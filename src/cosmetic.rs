@@ -38,11 +38,10 @@ pub fn compare(workspace: &Path, base: &str, sources: &BTreeSet<String>) -> Comp
         };
         if old.text == new.text {
             result.unchanged.insert(path.clone());
-        } else if let Some((name, _)) = old
-            .annotations
-            .iter()
-            .find(|(name, count)| new.annotations.get(*name).copied().unwrap_or(0) < **count)
-        {
+        } else if let Some((name, _)) = old.annotations.iter().find(|(name, count)| {
+            new.annotations.get(*name).copied().unwrap_or(0) < **count
+                && !inert(&workspace.join(path), &old.text, name)
+        }) {
             result.annotation_fallback = Some(format!("{path} lost an occurrence of @{name}"));
         } else if !kotlin
             && matches!((final_statements(&old.text), final_statements(&new.text)), (Some(a), Some(b)) if a == b)
@@ -51,6 +50,66 @@ pub fn compare(workspace: &Path, base: &str, sources: &BTreeSet<String>) -> Comp
         }
     }
     result
+}
+
+/// Whether no framework finds a class by this annotation, so losing it hides nothing: the
+/// changed class and its users stay selected by their references. `text` is the
+/// comment-free source that used it. Unknown annotations are not inert.
+fn inert(file: &Path, text: &str, name: &str) -> bool {
+    const BUILT_IN: &[&str] = &[
+        "Deprecated",
+        "FunctionalInterface",
+        "Override",
+        "SafeVarargs",
+        "Suppress",
+        "SuppressWarnings",
+    ];
+    const LIBRARIES: &[&str] = &[
+        "com.fasterxml.jackson.annotation.",
+        "org.jetbrains.annotations.",
+        "org.jspecify.annotations.",
+        "org.junit.jupiter.api.",
+        "org.junit.jupiter.params.",
+    ];
+    const NAMES: &[&str] = &[
+        "jakarta.annotation.Nonnull",
+        "jakarta.annotation.Nullable",
+        "javax.annotation.Nonnull",
+        "javax.annotation.Nullable",
+        "org.junit.After",
+        "org.junit.AfterClass",
+        "org.junit.Before",
+        "org.junit.BeforeClass",
+        "org.junit.Ignore",
+        "org.junit.Rule",
+        "org.junit.Test",
+    ];
+    // Kotlin use-site targets: `@field:JsonProperty`.
+    let name = name.rsplit(':').next().unwrap_or(name);
+    let first = name.split('.').next().unwrap_or(name);
+    let mut imports = text
+        .split([';', '\n'])
+        .filter_map(|line| line.trim_start().strip_prefix("import "))
+        .map(str::trim)
+        .filter(|import| {
+            import
+                .rsplit(|c: char| c == '.' || c.is_whitespace())
+                .next()
+                == Some(first)
+        });
+    match (imports.next(), imports.next()) {
+        // A project annotation can shadow a built-in one from its own package.
+        (None, _) if BUILT_IN.contains(&name) => ["java", "kt"]
+            .iter()
+            .all(|e| !file.with_file_name(format!("{name}.{e}")).exists()),
+        // Aliases contain a space, so they match nothing below.
+        (Some(import), None) => {
+            NAMES.contains(&import)
+                || LIBRARIES.iter().any(|l| import.starts_with(l))
+                    && !import.contains(char::is_whitespace)
+        }
+        _ => false,
+    }
 }
 
 /// The comment-free statements of a Java source that declare something `final`, counted.
@@ -313,6 +372,44 @@ mod tests {
         }
         assert!(code(r#""${run { @Marker f() }}""#, true).is_none());
         assert!(code(r#""\\${f("x")}""#, true).is_none());
+    }
+
+    #[test]
+    fn only_known_annotations_are_inert() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("A.java");
+        let check = |source: &str, name: &str, kotlin: bool| {
+            let code = code(source, kotlin).unwrap();
+            assert!(code.annotations.contains_key(name), "{source}");
+            inert(&file, &code.text, name)
+        };
+        let jackson = "package a;\nimport com.fasterxml.jackson.annotation.JsonProperty;\n";
+        for (source, name, kotlin) in [
+            ("class A { @Override public int f() {} }", "Override", false),
+            (&format!("{jackson}class A {{ @JsonProperty int x; }}"), "JsonProperty", false),
+            (&jackson.replace(';', "").replace("Property\n", "Property\nclass A(@field:JsonProperty val x: Int)"), "field:JsonProperty", true),
+            ("import com.fasterxml.jackson.annotation.JsonSubTypes; @JsonSubTypes.Type class A {}", "JsonSubTypes.Type", false),
+            ("import org.junit.jupiter.api.Disabled; @Disabled class A {}", "Disabled", false),
+        ] {
+            assert!(check(source, name, kotlin), "{source}");
+        }
+        for (source, name, kotlin) in [
+            ("import org.springframework.context.event.EventListener; class A { @EventListener void f() {} }", "EventListener", false),
+            // The import may come from anywhere, or is not visible.
+            ("import com.fasterxml.jackson.annotation.*; @JsonProperty class A {}", "JsonProperty", false),
+            ("import acme.Override; @Override class A {}", "Override", false),
+            ("import org.junit.jupiter.api.Test as Fast\n@Fast class A", "Fast", true),
+            ("import org.springframework.stereotype.Component as Test\n@Test class A", "Test", true),
+            ("@interface A {}", "interface", false),
+        ] {
+            assert!(!check(source, name, kotlin), "{source}");
+        }
+        std::fs::write(temp.path().join("Override.java"), "@interface Override {}").unwrap();
+        assert!(!check(
+            "class A { @Override int f() {} }",
+            "Override",
+            false
+        ));
     }
 
     #[test]
