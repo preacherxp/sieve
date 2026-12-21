@@ -34,8 +34,9 @@ runs:
         MAVEN_VERSION: ${{ inputs.tool-version || '3.9.9' }}
       run: |
         url="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz"
-        curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/maven.tar.gz"
-        curl --fail --location --silent --show-error "$url.sha512" -o "$RUNNER_TEMP/maven.sha512"
+        # Maven Central rate-limits shared runners (HTTP 429), which curl retries.
+        curl --retry 5 --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/maven.tar.gz"
+        curl --retry 5 --fail --location --silent --show-error "$url.sha512" -o "$RUNNER_TEMP/maven.sha512"
         printf '%s  %s\n' "$(cat "$RUNNER_TEMP/maven.sha512")" "$RUNNER_TEMP/maven.tar.gz" | sha512sum --check
         tar -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
         echo "$RUNNER_TEMP/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"

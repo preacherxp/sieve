@@ -1,6 +1,8 @@
 package example
 
 object Quote {
-    fun price(parcel: Parcel): Int =
-        (Rates.BASE_FEE + Rates.PER_KILO * parcel.kilos) * Zone.of(parcel.country).multiplier
+    fun price(parcel: Parcel): Int {
+        val amount = Rates.BASE_FEE + Rates.PER_KILO * parcel.kilos
+        return amount * Zone.of(parcel.country).multiplier
+    }
 }

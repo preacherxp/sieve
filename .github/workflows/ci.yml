@@ -143,6 +143,11 @@ jobs:
           rustup toolchain install 1.92.0 --profile minimal
           cargo +1.92.0 test --locked --test native -- --ignored --exact \
             sample_projects::native_sample_mutations_match_full_execution
+      - name: Check the upstream Commons Text regression
+        if: matrix.variant == 'samples' && matrix.tool == 'maven' && github.event_name == 'pull_request'
+        env:
+          SIEVE_UPSTREAM_RESULTS: validation-results/selected/text158
+        run: cargo +1.92.0 test --locked --test upstream_regressions -- --ignored
       - name: Reject unsupported Gradle layouts
         if: matrix.variant == 'edge' && matrix.tool == 'gradle'
         run: cargo +1.92.0 test --locked --test native unsupported_gradle_ -- --ignored
