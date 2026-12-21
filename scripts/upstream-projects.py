@@ -108,10 +108,11 @@ config["class_level"] = True
 json.dump(config, open(root + "/impact.json", "w"), indent=2)
 git("add", "-Af", "impact.json")
 git("commit", "-qam", "Configure Sieve")
-code, seconds, count, failed, data = sieve("baseline", "--full")
+# Observation reads every native report, so a green project it cannot read fails here.
+code, seconds, count, failed, data = sieve("baseline", "--full", "--observe")
 result["baseline"] = dict(exit=code, seconds=seconds, cases=count, failed=failed[:30], dirty=git("status", "--porcelain").decode().splitlines()[:10])
 if code != 0 or failed or not count:
-    code, _, count, again, _ = sieve("baseline-retry", "--full")
+    code, _, count, again, _ = sieve("baseline-retry", "--full", "--observe")
     result["baseline"]["retry"] = dict(exit=code, cases=count, failed=again[:30])
     if code != 0 or again or not count:
         finish("red baseline")
