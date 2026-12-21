@@ -8,11 +8,11 @@ const USAGE: &str = "sieve replay --workspace PATH [--commits N] [--run | --walk
     [--executable PATH] [--output FILE] [-- BUILD_ARGS]\n\n\
     Uses the workspace's impact.json for each of the last N first-parent commits.\n\
     --run executes the full suite and the selection on every commit from clean trees and\n\
-    reports missed failures and inconclusive builds (exit 1); --plant also plants a bug in each\n\
-    commit's changed main code and runs both again, so a selection that misses it fails.\n\
+    reports missed failures and inconclusive builds (exit 1); --plant also plants a bug in\n\
+    changed main code when the full suite passed, so a selection that misses it fails.\n\
     --walk (local mode, single-module Maven or Gradle) applies the commits in order to one working\n\
     tree, carrying test records and build output forward, and compares `sieve run` with a\n\
-    native full build; --plant also plants a bug in each commit's changed code.\n\
+    native full build; --plant requires a passing full reference here too.\n\
     JSON goes to stdout or --output FILE. A readable report goes to stderr and, with\n\
     --output, is also saved as FILE.md; build logs are kept in FILE.logs.";
 
@@ -41,7 +41,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Commits the checked-out tree plus the Sieve configuration, as a maintained setup would.
-fn configure(clone: &Path, workspace: &Path, config: &Config, message: &str) -> Result<String> {
+fn configure(clone: &Path, workspace: &Path, config: &mut Config, parent: bool) -> Result<String> {
     if config.tool == "maven" {
         for module in config.modules.keys() {
             let pom = workspace.join(module).join("pom.xml");
@@ -49,9 +49,12 @@ fn configure(clone: &Path, workspace: &Path, config: &Config, message: &str) -> 
             fs::write(&pom, crate::setup::maintained_pom(workspace, module, &xml)?)?;
         }
     }
-    let mut config: Config = serde_json::from_value(serde_json::to_value(config)?)?;
-    if !crate::js::is_js(&config.tool) {
-        config.build_fingerprint = Some(crate::fingerprint::build_inputs(workspace)?);
+    // Both snapshots need the parent's fingerprint: a synthetic impact.json diff forces ALL.
+    if parent && !crate::js::is_js(&config.tool) {
+        config.build_fingerprint = Some(crate::fingerprint::build_inputs_with_logic(
+            workspace,
+            &config.build_logic,
+        )?);
     }
     fs::write(
         workspace.join("impact.json"),
@@ -66,7 +69,11 @@ fn configure(clone: &Path, workspace: &Path, config: &Config, message: &str) -> 
             "--no-verify",
             "--allow-empty",
             "-m",
-            message,
+            if parent {
+                "configured parent"
+            } else {
+                "configured commit"
+            },
         ],
     )?;
     git(clone, &["rev-parse", "HEAD"])
@@ -85,7 +92,8 @@ fn execute(
     git(clone, &["clean", "-fdxq", "-e", "node_modules"])?;
     let mut command = Command::new(env::current_exe()?);
     // The test hook breaks the selector, never the full reference it is judged against.
-    if selection.contains(&"--full") {
+    let full = selection.contains(&"--full");
+    if full {
         command.env_remove("SIEVE_BROKEN_SELECTOR");
     }
     timing::run(
@@ -100,7 +108,73 @@ fn execute(
         log,
         workspace,
         &config.tool,
+        full,
     )
+}
+
+fn skip_plant(plant: bool, reference: &Timed) -> Option<Value> {
+    (plant && (reference.inconclusive() || !reference.failed.is_empty())).then(|| {
+        json!({"mutant": null, "inconclusive": true, "reason": "unmutated reference failed or was inconclusive"})
+    })
+}
+
+fn read_selection(path: &Path, selected: &mut Timed) -> Value {
+    let read = || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    match read() {
+        Ok(selection) => selection,
+        Err(error) => {
+            selected
+                .report_error
+                .get_or_insert_with(|| format!("cannot read selection JSON: {error}"));
+            Value::Null
+        }
+    }
+}
+
+/// Separate production-source edits from cheap no-build decisions and early failures.
+fn source_feedback(pairs: &[(&Value, f64, f64)], reference: &str) -> String {
+    let mut full = Vec::new();
+    let mut selected = Vec::new();
+    let mut slower = 0;
+    let mut long = 0;
+    let mut target = 0;
+    for &(record, before, after) in pairs {
+        let selection = &record["selection"];
+        let source = selection["changed"].as_array().is_some_and(|paths| {
+            paths.iter().filter_map(Value::as_str).any(|path| {
+                (path.starts_with("src/main/") || path.contains("/src/main/"))
+                    && (path.ends_with(".java") || path.ends_with(".kt"))
+            })
+        });
+        let green = |run: &Value| {
+            run["exit"] == 0
+                && run["failed"].as_array().is_some_and(Vec::is_empty)
+                && run["cases"].as_u64().is_some_and(|n| n > 0)
+        };
+        if !source
+            || selection["mode"] == "NONE"
+            || !green(&record[reference])
+            || !green(&record["selected"])
+        {
+            continue;
+        }
+        full.push(before);
+        selected.push(after);
+        slower += usize::from(after > before);
+        if before >= 1200.0 {
+            long += 1;
+            target += usize::from(after <= 300.0);
+        }
+    }
+    if full.is_empty() {
+        return String::new();
+    }
+    let median = |times: &[f64]| timing::stats(times)["median"].as_f64().unwrap();
+    let mut text = format!("\nPassing Java/Kotlin `src/main` edits with executed tests: {} pairs. Median feedback time: full {:.1} s → selected {:.1} s; slower selected runs: {slower}.\n", full.len(), median(&full), median(&selected));
+    if long > 0 {
+        text += &format!("\nFull ≥20 min and selected ≤5 min: {target} of {long} eligible pairs. Repeat each edit before claiming a speedup.\n");
+    }
+    text
 }
 
 /// A reviewable view of the existing JSON; only usable pairs contribute to savings.
@@ -125,11 +199,13 @@ fn markdown(report: &Value) -> String {
         .filter(|r| r["inconclusive"] == true)
         .count();
     let added_failures = |r: &Value| {
-        r["selected"]["failed"].as_array().is_some_and(|selected| {
-            selected.iter().any(|failure| {
-                r[reference]["failed"]
-                    .as_array()
-                    .is_none_or(|full| !full.contains(failure))
+        ["failed", "failed_cases"].iter().any(|&key| {
+            r["selected"][key].as_array().is_some_and(|selected| {
+                selected.iter().any(|failure| {
+                    r[reference][key]
+                        .as_array()
+                        .is_none_or(|full| !full.contains(failure))
+                })
             })
         })
     };
@@ -152,6 +228,7 @@ fn markdown(report: &Value) -> String {
             if r["inconclusive"] != false
                 || !r["missed"].as_array()?.is_empty()
                 || added_failures(r)
+                || r[reference]["exit"] != r["selected"]["exit"]
                 || fetched(&r[reference])
                 || fetched(&r["selected"])
             {
@@ -233,7 +310,15 @@ fn markdown(report: &Value) -> String {
             }
             text += ". Negative savings mean a slower selected run.\n";
         }
-        text += &format!("\nExcluded from savings: {} replayed commits with differing failures, validation problems, unequal caches, or missing/invalid timing. These are build wall times, not total CI job time.\n", replayed.len() - pairs.len());
+        text += &source_feedback(&pairs, reference);
+        text += &format!("\nExcluded from savings: {} replayed commits with differing failures or exits, validation problems, unequal caches, or missing/invalid timing. These are build wall times, not total CI job time.\n", replayed.len() - pairs.len());
+        let empty = replayed
+            .iter()
+            .filter(|r| r[reference]["cases"] == 0 && r[reference]["report_error"].is_string())
+            .count();
+        if empty > 0 {
+            text += &format!("Full references without usable test cases: {empty}. Check test discovery and report paths.\n");
+        }
         if !cold.is_empty() {
             let total = |key: &str| -> u64 {
                 cold.iter()
@@ -352,7 +437,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     let workspace = Path::new(&workspace.ok_or("--workspace is required")?).canonicalize()?;
-    let config = Config::read(&workspace)?;
+    let mut config = Config::read(&workspace)?;
     if walk_history && crate::js::is_js(&config.tool) {
         return Err("--walk needs local mode, which supports only Maven and Gradle".into());
     }
@@ -414,10 +499,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         // The configured parent, then the commit's tree with the same configuration.
         let prepared = git(&clone, &["checkout", "-q", "--detach", "-f", &parent])
             .and_then(|_| git(&clone, &["clean", "-fdxq", "-e", "node_modules"]))
-            .and_then(|_| configure(&clone, &clone_workspace, &config, "configured parent"))
+            .and_then(|_| configure(&clone, &clone_workspace, &mut config, true))
             .and_then(|base| {
                 git(&clone, &["read-tree", "-u", "--reset", commit])?;
-                configure(&clone, &clone_workspace, &config, "configured commit")?;
+                configure(&clone, &clone_workspace, &mut config, false)?;
                 Ok(base)
             });
         // JavaScript dependencies of the commit, reinstalled when its lockfile changes.
@@ -444,18 +529,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         let mut selected_args = vec!["--base", base.as_str()];
         selected_args.extend(&executable_args);
         let selection_arg = selection_path.to_str().ok_or("Non-UTF-8 path")?;
-        let select = Command::new(env::current_exe()?)
-            .arg("select")
-            .arg("--workspace")
-            .arg(&clone_workspace)
-            .args(["--base", &base, "--output", selection_arg])
-            .output()?;
-        if !select.status.success() {
-            record["skipped"] = json!(String::from_utf8_lossy(&select.stderr).trim());
-            records.push(record);
-            continue;
+        selected_args.extend(["--output", selection_arg]);
+        if selection_path.try_exists()? {
+            fs::remove_file(&selection_path)?;
         }
-        record["selection"] = serde_json::from_slice(&fs::read(&selection_path)?)?;
         if run {
             let mut full_args = vec!["--full"];
             full_args.extend(&executable_args);
@@ -468,9 +545,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 &extra,
                 &full_log,
             )?;
-            selected_args.extend(["--output", selection_arg]);
             let selected_log = logs.join(format!("{short}-selected.log"));
-            let selected = execute(
+            let mut selected = execute(
                 &clone,
                 &clone_workspace,
                 &config,
@@ -479,14 +555,16 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 &selected_log,
             )?;
             // Refined by class-level analysis during the run.
-            record["selection"] = serde_json::from_slice(&fs::read(&selection_path)?)?;
+            record["selection"] = read_selection(&selection_path, &mut selected);
             record["missed"] = json!(timing::missed(&full, &selected));
             record["inconclusive"] = json!(full.inconclusive() || selected.inconclusive());
             record["full"] = json!(full);
             record["full"]["log"] = json!(full_log);
             record["selected"] = json!(selected);
             record["selected"]["log"] = json!(selected_log);
-            if plant {
+            if let Some(skipped) = skip_plant(plant, &full) {
+                record["planted"] = skipped;
+            } else if plant {
                 // The planted bug sits in the commit's own changed code: a selection that
                 // follows the change must run a test it breaks whenever the full suite does.
                 record["planted"] = match changed_code(&root, &prefix, commit)? {
@@ -513,6 +591,20 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     }
                     None => json!({"mutant": null, "reason": "no changed main source"}),
                 };
+            }
+        } else {
+            let select = Command::new(env::current_exe()?)
+                .arg("select")
+                .arg("--workspace")
+                .arg(&clone_workspace)
+                .args(&selected_args)
+                .arg("--")
+                .args(&extra)
+                .output()?;
+            if select.status.success() {
+                record["selection"] = serde_json::from_slice(&fs::read(&selection_path)?)?;
+            } else {
+                record["skipped"] = json!(String::from_utf8_lossy(&select.stderr).trim());
             }
         }
         records.push(record);
@@ -691,8 +783,6 @@ fn walk(
     checkout(&start)?;
     eprintln!("walk: warming up at {}", &start[..start.len().min(10)]);
     let warm = runner.sieve("warm-up", &["--full"])?;
-    let selection_file = temp.path().join("selection.json");
-    let selection_arg = selection_file.to_str().ok_or("Non-UTF-8 path")?.to_owned();
     let mut records = Vec::new();
     for commit in &history {
         let short = &commit[..commit.len().min(10)];
@@ -700,23 +790,26 @@ fn walk(
         eprintln!("walk {short} {subject}");
         let parent = format!("{commit}^");
         checkout(commit)?;
-        let selected = runner.sieve(
+        let selection_file = temp.path().join(format!("{commit}-selection.json"));
+        let selection_arg = selection_file.to_str().ok_or("Non-UTF-8 path")?;
+        let mut selected = runner.sieve(
             &format!("{short}-selected"),
-            &["--base", &parent, "--output", &selection_arg],
+            &["--base", &parent, "--output", selection_arg],
         )?;
-        let selection: Value =
-            serde_json::from_slice(&fs::read(&selection_file).unwrap_or_default())
-                .unwrap_or(Value::Null);
+        let selection = read_selection(&selection_file, &mut selected);
         let native = runner.native(&format!("{short}-native"))?;
         let missed = timing::missed(&native, &selected);
         let mut record = json!({
             "commit": commit, "subject": subject,
-            "selection": {"mode": selection["mode"], "tests": selection["tests"], "reason": selection["reason"]},
+            "selection": {"mode": selection["mode"], "tests": selection["tests"], "reason": selection["reason"],
+                          "changed": selection["changed"], "skipped_methods": selection["skipped_methods"]},
             "clean": selection["reason"].as_str().is_some_and(|r| r.contains("clean:")),
             "inconclusive": native.inconclusive() || selected.inconclusive(),
             "selected": selected, "native": native, "missed": missed,
         });
-        if plant {
+        if let Some(skipped) = skip_plant(plant, &native) {
+            record["planted"] = skipped;
+        } else if plant {
             let planted = match changed_code(&root, &prefix, commit)? {
                 Some(region) => {
                     let cell = std::cell::RefCell::new(&mut runner);
@@ -802,6 +895,34 @@ fn walk(
 mod tests {
     use super::markdown;
     use serde_json::json;
+
+    #[test]
+    fn source_feedback_keeps_slow_fallbacks_but_not_empty_cold_or_failed_pairs() {
+        let pair = |path: &str, mode: &str, seconds: u32| {
+            json!({
+                "selection": {"mode": mode, "changed": [path]},
+                "inconclusive": false, "missed": [],
+                "full": {"exit": 0, "cases": 10, "seconds": 1200, "failed": []},
+                "selected": {"exit": 0, "cases": 2, "seconds": seconds, "failed": []}
+            })
+        };
+        let source = "module/src/main/kotlin/Foo.kt";
+        let mut cold = pair(source, "SUBSET", 1);
+        cold["full"]["cold_start"] = json!({"artifacts": 1});
+        let mut empty = pair(source, "SUBSET", 2);
+        empty["selected"]["cases"] = json!(0);
+        let mut failed = pair(source, "SUBSET", 3);
+        for key in ["full", "selected"] {
+            failed[key]["failed"] = json!(["FooTest"]);
+        }
+        let report = markdown(&json!({
+            "summary": {"full_seconds": 7200},
+            "records": [pair(source, "SUBSET", 300), pair("src/main/java/Foo.java", "ALL", 1300),
+                        pair("src/test/java/Test.java", "SUBSET", 5), cold, empty, failed]
+        }));
+        assert!(report.contains("2 pairs. Median feedback time: full 1200.0 s → selected 800.0 s; slower selected runs: 1."));
+        assert!(report.contains("selected ≤5 min: 1 of 2 eligible pairs"));
+    }
 
     #[test]
     fn hunks_give_new_side_lines() {

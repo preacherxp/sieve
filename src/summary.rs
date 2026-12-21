@@ -269,7 +269,7 @@ impl Summary {
             ));
         } else if self.classes_total == 0 {
             lines.push(format!("sieve: ran no tests in {:.1} s", self.seconds));
-        } else if self.classes_run == self.classes_total {
+        } else if self.classes_run == self.classes_total && self.cases_run == self.cases_total {
             lines.push(format!(
                 "sieve: ran all {} ({}) in {:.1} s",
                 plural(self.classes_total, "test class"),
