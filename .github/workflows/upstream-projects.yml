@@ -1,0 +1,83 @@
+name: Upstream projects
+# Undoes real bug fixes in pinned open-source projects and checks that Sieve still runs the
+# failing tests. Jobs run third-party builds: no secrets, no caches, a read-only token.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 6'
+  pull_request:
+    paths:
+      - .github/workflows/upstream-projects.yml
+      - scripts/upstream-projects.py
+      - fixtures/upstream/projects.json
+permissions:
+  contents: read
+concurrency:
+  group: upstream-projects-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Build Sieve
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      repos: ${{ steps.repos.outputs.repos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          cargo +1.92.0 build --locked --release
+      - id: repos
+        run: echo "repos=$(jq -c 'map(.repo)' fixtures/upstream/projects.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sieve
+          path: target/release/sieve
+          retention-days: 1
+  project:
+    name: ${{ matrix.repo }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJSON(needs.build.outputs.repos) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            25
+            21
+      - uses: actions/download-artifact@v4
+        with:
+          name: sieve
+          path: ${{ runner.temp }}/bin
+      - name: Undo real fixes and compare selected with full runs
+        env:
+          REPO: ${{ matrix.repo }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/sieve"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          # Google's mirror of Maven Central avoids the HTTP 429 answers shared runners get.
+          mkdir -p ~/.m2
+          echo '<settings><mirrors><mirror><id>gcs</id><mirrorOf>central</mirrorOf><url>https://maven-central.storage-download.googleapis.com/maven2/</url></mirror></mirrors></settings>' > ~/.m2/settings.xml
+          echo "ARTIFACT=${REPO//\//__}" >> "$GITHUB_ENV"
+          python3 scripts/upstream-projects.py fixtures/upstream/projects.json "$REPO" "$RUNNER_TEMP/upstream"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/upstream/results/
+          retention-days: 14
