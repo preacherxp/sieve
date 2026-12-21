@@ -454,6 +454,13 @@ mod tests {
             let parsed = crate::reports::read_reports(temp.path(), "maven")?;
             assert_eq!(parsed.completed.contains(".:unit:ExampleTest"), complete);
         }
+        fs::write(
+            &report,
+            r#"<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="ExampleTest" name="works"><flakyError/></testcase></testsuite>"#,
+        )?;
+        assert!(crate::reports::read_reports(temp.path(), "maven")?
+            .completed
+            .is_empty());
         fs::write(report, "<testsuite tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\"><testcase classname=\"ExampleTest\" name=\"works\"/>")?;
         assert!(crate::reports::read_reports(temp.path(), "maven").is_err());
         Ok(())

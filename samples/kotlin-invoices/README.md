@@ -31,5 +31,5 @@ IMPACT_TOOL=gradle cargo test --locked --test native native_sample_mutations -- 
 ```
 
 The independent oracle checks native full builds and both selection modes for an
-inline-function bug, a formatting bug, a sealed-branch bug, a test edit, a build-file
-edit, and a docs-only edit, with exact classes, invocation counts, and failures.
+inline-function bug, a formatting bug, a sealed-branch bug, and a test edit. It checks
+exact classes, invocation counts, failures, and report cleanup on a docs-only follow-up.

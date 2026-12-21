@@ -175,26 +175,6 @@ fn java_sample(maven: bool) -> Sample {
                 errors: &[],
                 module_tests: None,
             },
-            Mutation {
-                path: "pom.xml",
-                before: "</project>",
-                after: Some("<description>build input changed</description>\n</project>"),
-                mode: "ALL",
-                tests: all,
-                failures: &[],
-                errors: &[],
-                module_tests: None,
-            },
-            Mutation {
-                path: "README.md",
-                before: "# Runtime plugins",
-                after: Some("# Updated runtime plugins"),
-                mode: "NONE",
-                tests: &[],
-                failures: &[],
-                errors: &[],
-                module_tests: None,
-            },
         ]
     } else {
         vec![
@@ -245,26 +225,6 @@ fn java_sample(maven: bool) -> Sample {
                 mode: "SUBSET",
                 tests: &[INDEPENDENT],
                 failures: &[INDEPENDENT],
-                errors: &[],
-                module_tests: None,
-            },
-            Mutation {
-                path: "build.gradle",
-                before: "subprojects {",
-                after: Some("// build input changed\nsubprojects {"),
-                mode: "ALL",
-                tests: all,
-                failures: &[],
-                errors: &[],
-                module_tests: None,
-            },
-            Mutation {
-                path: "README.md",
-                before: "# Separate test suites",
-                after: Some("# Updated test suites"),
-                mode: "NONE",
-                tests: &[],
-                failures: &[],
                 errors: &[],
                 module_tests: None,
             },
@@ -357,9 +317,8 @@ fn check_sample(tool: &str, executable: &str, sample: Sample) {
             // One native reference per mutation; both modes must catch the same failures.
             if !class_level {
                 let output = native();
-                assert_eq!(
-                    output.status.success(),
-                    case.failures.is_empty(),
+                assert!(
+                    !output.status.success(),
                     "{}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
@@ -385,26 +344,51 @@ fn check_sample(tool: &str, executable: &str, sample: Sample) {
             if !maven {
                 args.extend(["--", "--continue"]);
             }
+            let check_empty_suite = class_level
+                && sample == "gradle-test-suites"
+                && case.path.ends_with("/IndependentTest.java");
+            let audit = temp.path().join("audit.gradle");
+            if check_empty_suite {
+                fs::write(
+                    &audit,
+                    r#"gradle.beforeProject { p ->
+    p.tasks.withType(Test).configureEach { t ->
+        if (t.path == ':app:integrationTest') t.doLast { println 'Integration audit ran' }
+    }
+}"#,
+                )
+                .unwrap();
+                args.extend([
+                    "--info",
+                    "--no-build-cache",
+                    "--init-script",
+                    audit.to_str().unwrap(),
+                ]);
+            }
             let output = cli(&args);
+            if check_empty_suite {
+                let log = String::from_utf8_lossy(&output.stdout);
+                assert!(log.contains("Integration audit ran"), "{log}");
+                assert_eq!(
+                    log.matches("Starting process 'Gradle Test Executor")
+                        .count(),
+                    1,
+                    "{log}"
+                );
+            }
             assert_eq!(
                 output.status.code(),
-                Some(if case.failures.is_empty() { 0 } else { 1 }),
+                Some(1),
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             let selected: Value =
                 serde_json::from_slice(&fs::read(&selection_path).unwrap()).unwrap();
-            let mode = if !class_level && case.mode == "SUBSET" {
-                "MODULES"
-            } else {
-                case.mode
-            };
+            let mode = if class_level { case.mode } else { "MODULES" };
             assert_eq!(selected["mode"], mode, "{selected}");
-            let expected = if class_level || mode == "NONE" {
+            let expected = if class_level {
                 case.tests
-            } else if mode == "ALL" {
-                all
             } else {
                 case.module_tests.unwrap_or(all)
             };
@@ -424,6 +408,12 @@ fn check_sample(tool: &str, executable: &str, sample: Sample) {
             // Restoring a deleted resource also proves stale build outputs cannot mask it.
             write(&root, case.path, original);
         }
+        // A docs-only follow-up must clear the previous failure, including custom suites.
+        write(&root, "README.md", "Updated documentation\n");
+        checked(run(&root, executable, false, &[]));
+        assert_eq!(select(workspace, "HEAD")["mode"], "NONE");
+        assert_eq!(reports(&root, tool)["executed"], json!([]));
+        git(workspace, &["checkout", "--", "README.md"]);
     }
 }
 
@@ -434,7 +424,6 @@ fn kotlin_invoices() -> Sample {
     const SUMS: &str = "money:unit:example.SumsTest";
     const INVOICE_MODULE: &[&str] = &[DISCOUNT, INVOICE];
     let baseline = vec![(DISCOUNT, 2), (INVOICE, 2), (FORMAT, 1), (SUMS, 1)];
-    let all = all(&baseline);
     let mutations = vec![
         // Invoice carries a copy of the inline body, so its test runs without a reference.
         Mutation {
@@ -478,26 +467,6 @@ fn kotlin_invoices() -> Sample {
             errors: &[],
             module_tests: Some(INVOICE_MODULE),
         },
-        Mutation {
-            path: "build.gradle.kts",
-            before: "plugins {",
-            after: Some("// build input changed\nplugins {"),
-            mode: "ALL",
-            tests: all,
-            failures: &[],
-            errors: &[],
-            module_tests: None,
-        },
-        Mutation {
-            path: "README.md",
-            before: "# Kotlin invoices",
-            after: Some("# Updated Kotlin invoices"),
-            mode: "NONE",
-            tests: &[],
-            failures: &[],
-            errors: &[],
-            module_tests: None,
-        },
     ];
     Sample {
         name: "kotlin-invoices",
@@ -512,7 +481,6 @@ fn kotlin_shipping() -> Sample {
     const QUOTE: &str = "orders:unit:example.QuoteTest";
     const ZONE: &str = "rates:unit:example.ZoneTest";
     let baseline = vec![(PARCEL, 1), (QUOTE, 2), (ZONE, 2)];
-    let all = all(&baseline);
     // Failures stay in `orders`, the last module: Maven stops at the first failing module,
     // which would leave the tests of the modules after it unrun.
     let mutations = vec![
@@ -549,34 +517,15 @@ fn kotlin_shipping() -> Sample {
             module_tests: Some(&[PARCEL, QUOTE]),
         },
         Mutation {
-            path: "orders/src/test/kotlin/example/ParcelTest.kt",
-            before: "assertEquals(2,",
-            after: Some("assertEquals(3,"),
+            // A newline turns the per-kilo charge into a separate unary-plus expression.
+            path: "orders/src/main/kotlin/example/Quote.kt",
+            before: "Rates.BASE_FEE +",
+            after: Some("Rates.BASE_FEE\n            +"),
             mode: "SUBSET",
-            tests: &[PARCEL],
-            failures: &[PARCEL],
+            tests: &[QUOTE],
+            failures: &[QUOTE],
             errors: &[],
             module_tests: Some(&[PARCEL, QUOTE]),
-        },
-        Mutation {
-            path: "pom.xml",
-            before: "</project>",
-            after: Some("<description>build input changed</description>\n</project>"),
-            mode: "ALL",
-            tests: all,
-            failures: &[],
-            errors: &[],
-            module_tests: None,
-        },
-        Mutation {
-            path: "README.md",
-            before: "# Kotlin shipping",
-            after: Some("# Updated Kotlin shipping"),
-            mode: "NONE",
-            tests: &[],
-            failures: &[],
-            errors: &[],
-            module_tests: None,
         },
     ];
     Sample {

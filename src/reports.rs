@@ -8,10 +8,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Module/suite/class, native test name and outcome. Keep components separate:
+/// parameterized test names can contain arbitrary punctuation.
+pub(crate) type FailedCase = (String, String, &'static str);
+
 #[derive(Default, Serialize)]
 pub(crate) struct Reports {
     pub(crate) executed: BTreeSet<String>,
     pub(crate) failed: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) failed_cases: BTreeSet<FailedCase>,
+    #[serde(skip)]
+    pub(crate) flaky_cases: BTreeSet<String>,
     pub(crate) errors: BTreeSet<String>,
     pub(crate) skipped: BTreeSet<String>,
     pub(crate) cases: usize,
@@ -83,23 +91,30 @@ fn parse_report(path: &Path, prefix: &str, reports: &mut Reports) -> Result<()> 
                     .ok_or("Testcase missing name")?
                     .decode_and_unescape_value(reader.decoder())?
                     .into_owned();
-                if class.is_empty() || name.is_empty() || !reports.seen.insert((id.clone(), name)) {
+                if class.is_empty()
+                    || name.is_empty()
+                    || !reports.seen.insert((id.clone(), name.clone()))
+                {
                     return Err("Empty or duplicate test identity in XML reports".into());
                 }
-                case = Some(id);
+                case = Some((id, name));
                 (failed, skipped, error) = (false, false, false);
             }
-            Event::Start(tag) if case.is_some() => match tag.name().as_ref() {
-                b"failure" => failed = true,
-                b"error" => {
+            Event::Start(tag) => match (tag.name().as_ref(), &case) {
+                (b"flakyFailure" | b"flakyError", Some((id, name))) => {
+                    reports.flaky_cases.insert(format!("{id}#{name}"));
+                    reports.incomplete.insert(id.clone());
+                }
+                (b"failure", Some(_)) => failed = true,
+                (b"error", Some(_)) => {
                     failed = true;
                     error = true;
                 }
-                b"skipped" => skipped = true,
+                (b"skipped", Some(_)) => skipped = true,
                 _ => {}
             },
             Event::End(tag) if tag.name().as_ref() == b"testcase" => {
-                let id = case.take().ok_or("Unexpected testcase end")?;
+                let (id, name) = case.take().ok_or("Unexpected testcase end")?;
                 identities.insert(id.clone());
                 totals[0] += 1;
                 totals[1] += usize::from(failed && !error);
@@ -114,6 +129,11 @@ fn parse_report(path: &Path, prefix: &str, reports: &mut Reports) -> Result<()> 
                     reports.cases += 1;
                     reports.executed.insert(id.clone());
                     if failed {
+                        reports.failed_cases.insert((
+                            id.clone(),
+                            name,
+                            if error { "error" } else { "failure" },
+                        ));
                         reports.failed.insert(id);
                     }
                 }

@@ -12,7 +12,7 @@ A browsable version with diagrams lives in [site/guide.html](site/guide.html).
 |---|---|---|---|---|
 | Module-level | `select`/`run` with `impact.json` | Git diff + declared module graph | Modules | `src/main.rs` |
 | Class-level | `"class_level": true`, mode `MODULES` | Compiled bytecode of the revision | Test classes | `src/classes.rs`, `src/generated.rs` |
-| Local mode | `run --records` or `"records": true`, single-module Maven or Gradle | Per-test runtime records from earlier runs | Test classes | `src/records.rs`, `agent/` |
+| Local mode | `run --records` or `"records": true`, single-module Maven or Gradle | Per-test runtime records from earlier runs | Test classes, optionally Jupiter methods | `src/records.rs`, `agent/` |
 
 Module selection is the default, including single-module projects. Class selection is
 always opt-in. A configured `run` without a base selects `ALL` unless local mode was
@@ -48,7 +48,8 @@ sieve run --base REV
   │    └─ pomdiff::compare   effective models at the merge base (worktree) and now: only
   │                          dependencies/properties differ → those modules join MODULES
   ├─ [fingerprint mismatch && MODULES]
-  │    └─ setup::stale       rediscover the graph; impact.json still covers it → keep MODULES
+  │    └─ setup::stale       check the graph (reuse current POMs from comparison if available);
+  │                          impact.json still covers it → keep MODULES
   │                          (reason asks for refresh), else ALL ("run sieve refresh")
   ├─ [class_level && MODULES]   inside the build, between compiling and testing:
   │    ├─ sieve classes      Gradle: impactSelect, once for the selected modules
@@ -77,7 +78,13 @@ supertypes, dotted string constants, and Kotlin inline-function source maps. `af
 walks reverse edges from the classes compiled from changed sources:
 
 - a changed type affects its subtypes; a changed implementation affects callers of its
-  supertypes (DI, `ServiceLoader`), but not sibling implementations;
+  supertypes (DI, `ServiceLoader`), but not sibling implementations. `parse` uses the
+  instruction decoder in `src/bytecode.rs` to distinguish a direct `super` call from
+  virtual dispatch, including when both use the same constant-pool entry;
+- opt-in `explicit_construction` routes eligible internal Java implementations
+  through their visible creation sites instead of widening to all supertype callers.
+  The [construction assumptions](docs/reference.md#class-level-selection) apply
+  only to static source selection;
 - a changed non-private `static final` constant affects every class whose source names it,
   and every class without a findable source;
 - a reached DI component (Spring, Jakarta/CDI, Micronaut, Quarkus, JPA, JAX-RS) selects
@@ -144,6 +151,14 @@ report their jar, so a bump reruns the tests that ran or read the jar. Without a
 wrapper run with the same invocation (`statically_unreached`). `bytecode.rs` provides the change-insensitive digests: FNV-1a
 over method bodies and class shapes with constant-pool references resolved and debug
 attributes ignored.
+
+With `--with test-methods`, the agent also buckets project method hits by ordinary
+Jupiter leaf. `Current::case_evidence` checks the compiled test inventory and merges
+passing evidence into the class record (`cases`, with `""` for shared hits).
+`Decider::unchanged_cases` refines only production body changes with matching
+snapshots. `Filter` excludes exact `Class#method` leaves and reports them separately
+from skipped classes. A partial pass preserves omitted siblings' hits; incomplete
+partial evidence cannot advance the class hashes.
 
 The unchanged-run shortcut hashes source contents as well as metadata. Content edits
 that preserve modification times and failed/interrupted previous runs force a clean

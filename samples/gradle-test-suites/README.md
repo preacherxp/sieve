@@ -22,8 +22,8 @@ IMPACT_TOOL=gradle cargo test --locked --test native native_sample_mutations -- 
 
 The independent oracle checks native full builds and both selection modes for a
 formatter bug, shared fixture bug, integration resource change, integration test
-edit, unrelated unit test failure, build-file edit, and docs-only edit. It checks
-exact classes, invocation counts, failures, and nonzero failure status.
+edit, and unrelated unit test failure. It checks exact classes, invocation counts,
+failures, and nonzero failure status. A docs-only follow-up checks report cleanup.
 `--continue` lets independent Gradle test tasks finish while preserving failure;
 no test failures are ignored. `IMPACT_GRADLE` overrides `gradle`. The existing CI
 native checks include it.

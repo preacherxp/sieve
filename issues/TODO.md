@@ -3,6 +3,13 @@
 Issues 00–14 are closed. This list collects what they left open, grouped by kind. Results and
 catalogs for internal services stay outside this repository.
 
+## Next milestone: feedback time on slow JVM builds
+
+- [ ] [23: From 20 minutes to 5](23-slow-jvm-feedback.md). Prove a repeatable
+      improvement on production edits with independent full-suite failure checks.
+      Prioritize the largest measured source of elapsed time over further reductions
+      in test count.
+
 ## Verification
 
 - [ ] Re-run the planted-bug catalogs and commit walks done before 2026-10-01: their planted runs

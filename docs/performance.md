@@ -1,5 +1,169 @@
 # Preliminary performance measurements for this repository
 
+## Apache Curator unit job
+
+The [20-minute to 5-minute milestone](../issues/23-slow-jvm-feedback.md) is open.
+The benchmark uses the [upstream unit job](https://github.com/apache/curator/blob/0d09f025051f3a4def75bdeb472b0e7a20a0b12b/.github/workflows/ci.yml#L52-L83)
+on macOS ARM64 (M4 Pro, 48 GiB), Temurin 17 and Curator's Maven 3.9.4 wrapper. It includes
+`clean install -DskipTests` followed by `verify` on the same nine-project
+reactor as the unit job. Only `verify` uses Sieve (`--task verify` with
+`class_level` and experimental `explicit_construction` enabled). The four separate ZooKeeper compatibility jobs are
+not timed. Both commands run offline with warm dependencies.
+
+The six-commit preview ending at `0d09f02` produced six `MODULES` decisions:
+nine modules for each of the three fixes and two test changes, twelve for the
+Jackson upgrade. These are graph decisions before compilation. Two issues
+surfaced during execution:
+
+- Develocity 1.22.2 wrapped the test plugin in a proxy. The extension could
+  not set `skipTests` and upstream tests ran. Disabling only the local build
+  cache did not fix that. The comparison uses `-Ddevelocity.enabled=false`
+  on **both** sides. Surefire 3.0.0-M5 also needed its older exclusion-list
+  accessor to preserve native discovery.
+- A change to `DistributedDoubleBarrier` reached a test that shared a base
+  with other tests. Sieve treated `super.teardown()` in a sibling as a
+  possible call to the changed test. Distinguishing direct calls from
+  virtual calls reduced the recipes proposal from 59 classes to one.
+  The watcher probe still reached 59 through listener implementations with
+  default class-level dispatch.
+
+At `0d09f02`, the upstream `verify` warm-up alone took **52:35.82** on this
+machine, longer than the 10–30 minute screening range. Of 720 cases, six
+were skipped. `TestSimpleDistributedQueue.testOffer1` passed only on retry
+after a connection loss, and Develocity restored 17 goals. This run is
+excluded from matched comparisons. Recipes took 35:30 and Framework 12:48.
+The default watcher proposal included all 53 recipes classes with reports.
+
+The watcher reaches internal cache and listener implementations. Their
+interface callers pulled unrelated locks, elections and queues into the run.
+With [explicit construction](reference.md#class-level-selection), the same
+compiled recipes probe proposed 13 classes, including the watcher, cache
+and TTL node tests. The probe counts proposals, not elapsed time. The
+experiment assumes explicit Java construction: recipes uses direct factories
+and anonymous callbacks, its test resources contain logging configuration,
+and the discovery server's reflective payload construction uses a no-argument
+constructor, which stays on the wider path.
+
+Two initial barrier runs overlapped other builds and used class-level
+selection without `explicit_construction`. Neither qualifies:
+
+- At `81bf992` the selected job took 28.45 seconds: 15.22 for install and
+  13.23 for verify. The XML contained all three `TestDistributedDoubleBarrier`
+  cases and no other cases. Native `verify` took 53:01, but
+  `TestFramework.testExistsCreatingParents` and `TestLeaderSelectorEdges.flappingTest`
+  passed only on retry.
+- At `88dee99`, restoring only the pre-fix barrier produced four selected
+  cases in 55.46 seconds. Both builds failed `testSpuriousWakeup` on the
+  initial attempt and both retries. The full run also retried `flappingTest`.
+  The original report reader stopped at that XML, leaving the full archive
+  incomplete. This is evidence for the specific failure, not a validated pair.
+
+With `explicit_construction` on, reversing only the watcher at `0d09f02`
+ran 35 selected cases in 160.83 seconds (15.72 install, 145.11 verify).
+Both builds reported `ClassCastException` in `testDelegatingClientWatching`
+and `testDelegatingClientCuratorListenersNotLeaking` on all three attempts.
+Native `verify` stopped at recipes after 48:36 and two other tests passed
+only on retry: `TestLeaderSelectorEdges.flappingTest` and
+`TestInterProcessReadWriteLock.testBasic`. The original reader again stopped
+before archiving all XML. This check is excluded too.
+
+On the first isolated watcher reversal, the selection reproduced the two
+expected errors in 150.85 seconds. The native fork terminated during
+`TestReconfiguration` (exit 2) before the recipes module ran. Both commands
+returned 1 but the full XML contained neither watcher error, so the script
+rejected the comparison.
+
+On a fresh run after that crash, both builds exited 1 with exactly the two
+expected watcher errors (587 native cases in 2896.66 seconds, 35 selected
+in 150.56 seconds). `TestLeaderSelectorEdges.flappingTest` passed only on
+retry in the native run. The two terminal errors matched, but the pair was
+excluded.
+
+The isolated barrier reversal produced the same single terminal failure in
+both XML inventories: `TestDistributedDoubleBarrier.testSpuriousWakeup`.
+Both commands exited 1 (585 native cases in 2989.45 seconds, four selected
+in 50.13 seconds). Native `TestLeaderLatch.testWithCircuitBreaker` and
+`TestLeaderSelectorEdges.flappingTest` passed only on retry, so this is not
+a clean regression pair. Across the two completed reversals, selection
+retained all three terminal failures/errors with no extras. That comparison
+does not cover the transient failures seen only in the native runs.
+
+### Isolated production runs
+
+**One of nine pairs was usable.** For the watcher leak fix, the second
+pair took 52:09.23 native and 4:30.50 selected (11.57×, saving 47:38.73).
+All nine selected jobs finished below five minutes, but eight native jobs
+had tests that passed only on retry. `TestLeaderSelectorEdges.flappingTest`
+alone retried in six. No fix had three usable pairs, so this does not
+establish repeatability. Both sides exited 0 with stable final inventories.
+The selected runs had no retries or adapter fallbacks. Times below include
+install and verify, in seconds. The release binary SHA-256 was
+`fb1da2eb0bf67a0eaf5fe554d48c6e82c269fb4f47686b515c8bda1da1123f5d`.
+
+| Fix | Pair, first command | Native | Selected | Executed cases | Exclusion (native retry) |
+| --- | --- | ---: | ---: | --- | --- |
+| Watcher `0d09f02` | 1, selected | 3151.25 | 273.81 | 714 → 101 | `TestLeaderSelectorEdges.flappingTest` |
+| | 2, native | 3123.18 | 273.67 | 714 → 101 | `TestLeaderSelectorEdges.flappingTest` |
+| | 3, selected | 3388.46 | 272.56 | 714 → 101 | `TestSetData.testIdempotentSetConnectionLoss`, `TestLeaderLatch.testWithCircuitBreaker` |
+| Barrier `81bf992` | 1, selected | 3180.25 | 24.15 | 711 → 3 | `TestCreateReturningStat.testIdempotentCreateReturningStat`, `TestLeaderSelectorEdges.flappingTest` |
+| | 2, native | 3150.55 | 20.82 | 711 → 3 | `TestLeaderSelectorEdges.flappingTest` |
+| | 3, selected | 3159.44 | 20.35 | 711 → 3 | `TestPathChildrenCache.testChildrenInitializedNormal` |
+| Leak `a19cc69` | 1, selected | 3101.92 | 268.90 | 711 → 99 | `TestLeaderSelectorEdges.flappingTest` |
+| | 2, native | 3129.23 | 270.50 | 711 → 99 | None |
+| | 3, selected | 3126.70 | 268.77 | 711 → 99 | `TestLeaderSelectorEdges.flappingTest` |
+
+Raw medians including excluded runs (native / selected): watcher
+3151.25 / 273.67, barrier 3159.44 / 20.82, leak 3126.70 / 268.90 seconds.
+Only the second leak pair contributes to validated timing; it had no slowdown.
+
+The watcher runs spent 9.88–10.90 seconds on the clean install. From the
+selected XML, recipes accounted for 131–133 seconds (35 cases), service
+discovery 63 (26), async 50 (34) and the discovery server 1–2 (6).
+`TestServiceDiscovery` was the largest single suite at 49–50 seconds.
+XML times describe where execution went; the table uses process wall time.
+The selected barrier runs spent 9.70–11.10 seconds on install and 10.65–13.05
+on verify. All three executed `testBasic`, `testMultiClient` and `testOverSubscribed`.
+Short Rust checks overlapped the first native barrier run. The JVM jobs ran serially.
+
+### Reproduction
+
+Run [the benchmark](../scripts/benchmark-curator.py) with `JAVA_HOME` set
+to JDK 17 and a warm Maven repository. Each invocation needs a fresh output
+directory. The script clones the local checkout twice, logs the commands,
+and saves selection JSON, native XML, exit codes and both elapsed times.
+`summary.json` reports both medians, slowdowns and whether the timing goal
+was met for that fix. Check `fallbacks` in each selected `result.json` for
+plugin errors that widened execution.
+Run the cases sequentially for isolated timings:
+
+```bash
+cargo build --locked --release
+git clone https://github.com/apache/curator.git validation-results/curator
+status=0
+for change in watcher barrier leak regression barrier-regression; do
+  python3 scripts/benchmark-curator.py validation-results/curator "$change" \
+    "validation-results/curator-$change" || status=1
+done
+test "$status" -eq 0
+```
+
+Each fix gets three alternating pairs. Each reversed fix gets one correctness
+pair; a red job can stop at the failing module. The script rejects duplicate
+identities, unstable inventories, unexpected failures, mismatched exits and
+missing selected failures. On retries, M5 can put the last attempt's totals
+above the original cases. The benchmark requires the original console totals
+to match those cases and both retries to reproduce a terminal failure or error.
+It archives all XML before checking totals, records cases that passed only on
+retry under `flaky`, excludes their entire pair and exits nonzero. All three
+pairs must be usable to meet the timing goal.
+
+Other screening runs: Apache Commons Pool `c326e5e` passed 373 cases with
+13 skipped in a 6:45 Maven `clean test` warm-up. Resilience4j `2671d78`
+failed `LockFreeSlidingTimeWindowMetricsTest.stressTest` during the native
+Gradle build. Neither supplies a qualifying timing pair.
+
+## Repository fixture environment
+
 Measured 2026-09-21 on macOS ARM64, Java 17.0.20.1, Maven 4.0.0-rc-6 and
 Gradle 8.13. The source checkout is based on
 `72690f0c0529fdc7579a8168a79c6d93629fa542` plus this implementation's working-tree

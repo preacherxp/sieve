@@ -21,6 +21,7 @@ sieve run --workspace . --base HEAD
 | `rates/Rates.kt`, a `const val` | all 3 | `QuoteTest` |
 | `rates/Zone.kt` | all 3 | `ZoneTest`, `QuoteTest` |
 | `orders/Parcel.kt` | `orders` (2) | `ParcelTest`, `QuoteTest` |
+| `orders/Quote.kt`, newline before `+` | `orders` (2) | `QuoteTest` |
 
 `kotlinc` copies `const val` values into callers, so `Quote` keeps no reference to
 `Rates`. Sieve finds it because `Quote.kt` names the constant's owner. From the
@@ -31,6 +32,6 @@ IMPACT_TOOL=maven cargo test --locked --test native native_sample_mutations -- -
 ```
 
 The independent oracle checks native full builds and both selection modes for a
-changed constant, an enum lookup bug, an extension-property bug, a test edit, a
-build-file edit, and a docs-only edit, with exact classes, invocation counts, and
-failures. `IMPACT_MAVEN` overrides `mvn`.
+changed constant, an enum lookup bug, an extension-property bug, and a newline
+that drops the per-kilo charge. It checks exact classes, invocation counts, failures,
+and report cleanup on a docs-only follow-up. `IMPACT_MAVEN` overrides `mvn`.

@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const ACC_PUBLIC: u16 = 0x0001;
 const ACC_PRIVATE: u16 = 0x0002;
 const ACC_ABSTRACT: u16 = 0x0400;
 const ACC_ANNOTATION: u16 = 0x2000;
@@ -78,6 +79,8 @@ const SCANNING_MARKERS: &[&str] = &[
 
 #[derive(Debug, Default)]
 pub struct Class {
+    /// Non-public concrete type with no zero-argument constructor.
+    pub requires_construction: bool,
     /// Internal name, such as `example/Calculator$Inner`.
     pub name: String,
     /// Package-relative source path from the `SourceFile` attribute.
@@ -87,8 +90,8 @@ pub struct Class {
     /// Candidate class names from the constant pool: class entries, descriptors,
     /// signatures, annotations, and string constants such as `Class.forName` arguments.
     pub refs: BTreeSet<String>,
-    /// The subset of `refs` used other than as a declared supertype: owners of accessed
-    /// members, types in descriptors and member signatures, and string constants.
+    /// References beyond inheritance and direct `super` calls: possible dispatch,
+    /// field access, descriptors, member signatures and string constants.
     pub uses: BTreeSet<String>,
     /// Owners of the fields this class reads or writes.
     pub fields: BTreeSet<String>,
@@ -190,9 +193,9 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
     let count = r.u16()? as usize;
     let mut utf8: Vec<Option<String>> = vec![None; count];
     let mut class_refs = vec![0u16; count];
-    let mut member_refs = Vec::new();
-    let mut field_owners = Vec::new();
-    let mut method_refs = Vec::new();
+    let mut special = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    let mut members = Vec::new();
     let mut member_names = vec![0u16; count];
     let mut member_types = vec![0u16; count];
     let mut index = 1;
@@ -204,16 +207,7 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
                 utf8[index] = Some(String::from_utf8_lossy(r.take(len)?).into_owned());
             }
             7 => class_refs[index] = r.u16()?,
-            tag @ 9..=11 => {
-                let owner = r.u16()?;
-                let member = r.u16()?;
-                member_refs.push((owner, member));
-                if tag == 9 {
-                    field_owners.push(owner);
-                } else {
-                    method_refs.push((owner, member));
-                }
-            }
+            tag @ 9..=11 => members.push((index as u16, tag, r.u16()?, r.u16()?)),
             12 => {
                 member_names[index] = r.u16()?;
                 member_types[index] = r.u16()?;
@@ -222,7 +216,8 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
                 r.take(2)?;
             }
             15 => {
-                r.take(3)?;
+                r.take(1)?;
+                other.insert(r.u16()?);
             }
             3 | 4 | 17 | 18 => {
                 r.take(4)?;
@@ -245,34 +240,9 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
         text(name)
     };
     let mut class = Class::default();
-    // Constructor calls, including every subclass's `super()`, never dispatch to a subtype.
-    for &(owner, member) in &member_refs {
-        let name = member_names
-            .get(member as usize)
-            .ok_or("Invalid member index")?;
-        if text(*name)? != "<init>" {
-            class.uses.insert(class_name(owner)?.to_owned());
-        }
-    }
-    for &(owner, member) in &method_refs {
-        let name = *member_names
-            .get(member as usize)
-            .ok_or("Invalid member index")?;
-        let descriptor = *member_types
-            .get(member as usize)
-            .ok_or("Invalid member index")?;
-        class.calls.insert(format!(
-            "{}#{}{}",
-            class_name(owner)?,
-            text(name)?,
-            text(descriptor)?
-        ));
-    }
     let access = r.u16()?;
     class.annotation = access & ACC_ANNOTATION != 0;
-    for &owner in &field_owners {
-        class.fields.insert(class_name(owner)?.to_owned());
-    }
+    class.requires_construction = access & (ACC_PUBLIC | ACC_ABSTRACT) == 0;
     class.abstract_ = access & ACC_ABSTRACT != 0;
     class.name = class_name(r.u16()?)?.to_owned();
     let superclass = r.u16()?;
@@ -282,17 +252,73 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
     for _ in 0..r.u16()? {
         class.supers.push(class_name(r.u16()?)?.to_owned());
     }
+    let mut super_calls = Vec::new();
+    for (index, tag, owner, member) in members {
+        let name = *member_names
+            .get(member as usize)
+            .ok_or("Invalid member index")?;
+        let descriptor = *member_types
+            .get(member as usize)
+            .ok_or("Invalid member index")?;
+        let owner = class_name(owner)?;
+        let name = text(name)?;
+        if tag == 9 {
+            class.fields.insert(owner.to_owned());
+            class.uses.insert(owner.to_owned());
+            continue;
+        }
+        class
+            .calls
+            .insert(format!("{owner}#{name}{}", text(descriptor)?));
+        if name != "<init>" {
+            if class.supers.iter().any(|s| s == owner) {
+                super_calls.push((index, owner));
+            } else {
+                class.uses.insert(owner.to_owned());
+            }
+        }
+    }
+    let check_dispatch = class.supers.iter().any(|s| s != "java/lang/Object");
     for member in 0..2 {
         for _ in 0..r.u16()? {
             let access = r.u16()?;
             let name = text(r.u16()?)?;
-            r.take(2)?;
+            let descriptor = text(r.u16()?)?;
+            if name == "<init>" && descriptor == "()V" {
+                class.requires_construction = false;
+            }
             for _ in 0..r.u16()? {
                 let attribute = text(r.u16()?)?;
                 let len = r.u32()? as usize;
                 let body = r.take(len)?;
                 let mut a = Reader { bytes: body, at: 0 };
                 match attribute {
+                    "Code" if check_dispatch => {
+                        a.take(4)?;
+                        let len = a.u32()? as usize;
+                        crate::bytecode::instructions(a.take(len)?, |opcode, index, _| {
+                            match (opcode, index) {
+                                // The same parent can also be loaded as a class
+                                // literal, for instance by ServiceLoader.load(Base.class).
+                                (_, Some(i))
+                                    if class_refs.get(i as usize).is_some_and(|&n| n != 0) =>
+                                {
+                                    let name = class_name(i)?;
+                                    if class.supers.iter().any(|s| s == name) {
+                                        class.uses.insert(name.to_owned());
+                                    }
+                                }
+                                (0xb7, Some(index)) => {
+                                    special.insert(index);
+                                }
+                                (0xb6 | 0xb8 | 0xb9, Some(index)) => {
+                                    other.insert(index);
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+                    }
                     "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
                         for _ in 0..a.u16()? {
                             class
@@ -318,6 +344,13 @@ pub fn parse(bytes: &[u8]) -> Result<Class> {
                     class.constants.push(name.to_owned());
                 }
             }
+        }
+    }
+    // A direct super.method() cannot dispatch to a sibling. Keep virtual calls
+    // and method handles even when they share that same constant-pool entry.
+    for (index, owner) in super_calls {
+        if !special.contains(&index) || other.contains(&index) {
+            class.uses.insert(owner.to_owned());
         }
     }
     let package = class.name.rsplit_once('/').map_or("", |(p, _)| p);
@@ -452,8 +485,12 @@ pub fn load(dirs: &[(PathBuf, bool)]) -> Result<Vec<Class>> {
         if !seen.insert(dir.canonicalize()?) {
             return Ok(());
         }
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
+        let mut paths = fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<Vec<_>>>()?;
+        // File systems list entries in different orders, which would change the reasons.
+        paths.sort();
+        for path in paths {
             if path.is_dir() {
                 walk(&path, test, out, seen)?;
             } else if path.extension().is_some_and(|e| e == "class") {
@@ -609,10 +646,26 @@ fn declared_package(text: &str) -> Option<String> {
     }
 }
 
+fn site_document(text: &str) -> bool {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::Comment(_)) => continue,
+            Ok(Event::Start(tag)) => return tag.name().as_ref() == b"document",
+            _ => return false,
+        }
+    }
+}
+
 /// Class names spelled in the text files of source directories other than Java and Kotlin
 /// sources: bean definitions, factories, service files, and logging or mapping
 /// configuration. Values of `name` attributes, such as logger names, are left out.
-fn resource_names(workspace: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
+fn resource_names(
+    workspace: &Path,
+    site_module: Option<&Path>,
+) -> Result<Vec<(String, BTreeSet<String>)>> {
     const LIMIT: usize = 1 << 20;
     let files = text_files(workspace, false, &|path| {
         path.split('/').any(|segment| segment == "src")
@@ -621,6 +674,21 @@ fn resource_names(workspace: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
     let mut out = Vec::new();
     for (path, text) in files {
+        // Only the invoking Maven module has verified its resource roots. Unknown
+        // layouts, other modules and arbitrary XML under src/ still count.
+        if let Some(local) = site_module.and_then(|m| Path::new(&path).strip_prefix(m).ok()) {
+            if (local == Path::new("src/changes/changes.xml") || local.starts_with("src/site/xdoc"))
+                && path.ends_with(".xml")
+                && site_document(&text)
+            {
+                continue;
+            }
+            if local == Path::new("src/main/javadoc/overview.html")
+                || (local.starts_with("src/main/java") && local.ends_with("package.html"))
+            {
+                continue;
+            }
+        }
         if text.len() > LIMIT || text.contains('\0') {
             continue;
         }
@@ -965,7 +1033,7 @@ fn explain(classes: &[Class], cause: &[Option<Cause>], mut i: usize) -> String {
 /// or its owner. A reached DI component affects every test that starts a full container,
 /// and the Spring Boot slice tests whose slice scans its kind of component.
 pub fn affected(classes: &[Class], changed: &BTreeSet<String>, workspace: &Path) -> Result<Impact> {
-    affected_with(classes, changed, &BTreeSet::new(), workspace)
+    affected_with(classes, changed, &BTreeSet::new(), workspace, None, false)
 }
 
 /// `affected`, knowing that the changed sources in `stable` declare the same constant values
@@ -975,8 +1043,19 @@ pub fn affected_with(
     changed: &BTreeSet<String>,
     stable: &BTreeSet<String>,
     workspace: &Path,
+    site_module: Option<&Path>,
+    explicit_construction: bool,
 ) -> Result<Impact> {
-    affected_by(classes, Changes::Sources { changed, stable }, workspace)
+    affected_by(
+        classes,
+        Changes::Sources {
+            changed,
+            stable,
+            explicit_construction,
+        },
+        workspace,
+        site_module,
+    )
 }
 
 /// What changed: workspace-relative source paths, or internal class names.
@@ -984,11 +1063,17 @@ pub enum Changes<'a> {
     Sources {
         changed: &'a BTreeSet<String>,
         stable: &'a BTreeSet<String>,
+        explicit_construction: bool,
     },
     Classes(&'a BTreeSet<String>),
 }
 
-pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Result<Impact> {
+pub fn affected_by(
+    classes: &[Class],
+    changes: Changes,
+    workspace: &Path,
+    site_module: Option<&Path>,
+) -> Result<Impact> {
     let mut index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut by_source: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, class) in classes.iter().enumerate() {
@@ -1022,7 +1107,7 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
         for name in &class.refs {
             for j in lookup(name).filter(|&j| j != i) {
                 links[i].push(j);
-                // A subtype naming its supertype only in its declaration does not call it.
+                // Inheritance and direct super calls alone cannot dispatch to siblings.
                 if !class.supers.contains(name) || class.uses.contains(name) {
                     callers[j].insert(i);
                 }
@@ -1052,7 +1137,7 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
     // Spring reads its factory and import files only while it starts a context, which then
     // loads the classes they name, whatever the slice: auto-configuration, initializers,
     // listeners, and test context customizers.
-    let resources = resource_names(workspace)?;
+    let resources = resource_names(workspace, site_module)?;
     let spring = |resource: &str| resource.contains("META-INF/spring");
     let mut bootstrapped = vec![false; n];
     for (_, names) in resources.iter().filter(|(resource, _)| spring(resource)) {
@@ -1164,8 +1249,17 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
     };
     // Each item is a class, how it is affected, and whether its constants may have changed.
     let mut pending = Vec::new();
+    let explicit = matches!(
+        changes,
+        Changes::Sources {
+            explicit_construction: true,
+            ..
+        }
+    );
     match changes {
-        Changes::Sources { changed, stable } => {
+        Changes::Sources {
+            changed, stable, ..
+        } => {
             for path in changed {
                 let file = path.rsplit('/').next().unwrap_or(path);
                 if !workspace.join(path).is_file() {
@@ -1202,6 +1296,35 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
                         .map(|i| (i, Reach::Full, true, Cause::Changed)),
                 );
             }
+        }
+    }
+    // In a project with explicit construction, creation sites already lead back
+    // to the tests that can supply this implementation to an interface caller.
+    let mut constructed = vec![false; n];
+    if explicit {
+        for (i, class) in classes.iter().enumerate() {
+            if class.requires_construction
+                && !supers[i].is_empty()
+                && subtypes[i].is_empty()
+                && !component[i]
+                && class.annotations.is_empty()
+                && class.member_annotations.is_empty()
+                && class.source.as_ref().is_some_and(|s| s.ends_with(".java"))
+                && index[class.name.as_str()].len() == 1
+                && !resources
+                    .iter()
+                    .any(|(_, names)| names.contains(&class.name))
+            {
+                let constructor = format!("{}#<init>(", class.name);
+                constructed[i] = callers[i].iter().any(|&j| {
+                    (class.test || !classes[j].test)
+                        && classes[j].calls.iter().any(|c| c.starts_with(&constructor))
+                });
+            }
+        }
+        // A directly edited implementation can change the construction policy itself.
+        for &(i, ..) in &pending {
+            constructed[i] = false;
         }
     }
     // Scanning tests see every class of the packages they scan, whatever changed.
@@ -1272,11 +1395,13 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
                 .iter()
                 .map(|&j| (j, Reach::Full, false, Cause::Calls(i))),
         );
-        pending.extend(
-            supers[i]
-                .iter()
-                .map(|&j| (j, Reach::Dispatch, false, Cause::ImplementedBy(i))),
-        );
+        if !constructed[i] {
+            pending.extend(
+                supers[i]
+                    .iter()
+                    .map(|&j| (j, Reach::Dispatch, false, Cause::ImplementedBy(i))),
+            );
+        }
         if level == Reach::Full {
             pending.extend(
                 subtypes[i]
@@ -1330,6 +1455,19 @@ pub fn affected_by(classes: &[Class], changes: Changes, workspace: &Path) -> Res
         if class.test && !class.annotation && !class.name.contains('$') {
             let name = class.name.replace('/', ".");
             if reach[i] == Reach::Full {
+                // Native file excludes cannot filter children assembled inside a JUnit 3 suite.
+                if class
+                    .calls
+                    .contains("junit/framework/TestSuite#addTest(Ljunit/framework/Test;)V")
+                    && class
+                        .calls
+                        .iter()
+                        .any(|call| call.ends_with("#suite()Ljunit/framework/Test;"))
+                {
+                    return Ok(Impact::Fallback(format!(
+                        "{name} assembles nested JUnit 3 suites outside class-file filtering"
+                    )));
+                }
                 reasons
                     .entry(name.clone())
                     .or_insert_with(|| explain(classes, &cause, i));
@@ -2062,6 +2200,8 @@ mod tests {
                     &set(changed),
                     &set(stable),
                     graph.temp.path(),
+                    None,
+                    false,
                 )
                 .unwrap(),
             )
@@ -2080,6 +2220,57 @@ mod tests {
             impact(&[limits, derived], &[derived]),
             tests(&["t.DerivedTest", "t.LimitsTest"], &[])
         );
+    }
+
+    #[test]
+    fn nested_junit_suites_only_widen_when_reached() {
+        let mut suite = class("t/All", "t/All.java", true, &["t/Child"], &[]);
+        suite
+            .calls
+            .insert("junit/framework/TestSuite#addTest(Ljunit/framework/Test;)V".into());
+        suite
+            .calls
+            .insert("t/Child#suite()Ljunit/framework/Test;".into());
+        let graph = Graph::new(vec![
+            suite,
+            class("t/Child", "t/Child.java", true, &[], &[]),
+            class("t/Other", "t/Other.java", true, &[], &[]),
+        ]);
+        assert!(matches!(
+            graph.impact(&["src/test/java/t/Child.java"]),
+            Impact::Fallback(reason) if reason.contains("t.All assembles nested JUnit 3 suites")
+        ));
+        assert_eq!(
+            graph.impact(&["src/test/java/t/Other.java"]),
+            tests(&["t.Other"], &["t.All", "t.Child"])
+        );
+    }
+
+    #[test]
+    fn only_verified_maven_site_documents_are_omitted() {
+        let graph = Graph::new(vec![]);
+        for path in [
+            "a/src/site/xdoc/index.xml",
+            "a/src/changes/changes.xml",
+            "a/src/main/javadoc/overview.html",
+            "a/src/main/java/example/package.html",
+            "b/src/site/xdoc/index.xml",
+            "a/src/main/resources/src/site/xdoc/index.xml",
+            "a/src/custom/mapping.xml",
+        ] {
+            graph.source(path, "<document>example.Type</document>");
+        }
+        graph.source(
+            "a/src/site/xdoc/config.xml",
+            "<beans><!-- <document> -->example.Type</beans>",
+        );
+        assert_eq!(resource_names(graph.temp.path(), None).unwrap().len(), 8);
+        let kept = resource_names(graph.temp.path(), Some(Path::new("a"))).unwrap();
+        assert_eq!(kept.len(), 4);
+        assert!(kept
+            .iter()
+            .all(|(path, _)| path != "a/src/site/xdoc/index.xml"
+                && path != "a/src/changes/changes.xml"));
     }
 
     #[test]
@@ -2200,6 +2391,121 @@ mod tests {
             assert!(status.status.success(), "{status:?}");
         }
         Some(load(&[(classes, false), (tests, true)]).unwrap())
+    }
+
+    #[test]
+    fn explicit_construction_follows_factories_and_keeps_uncertain_dispatch() {
+        let graph = Graph::new(Vec::new());
+        let edit = "src/main/java/a/Price.java";
+        graph.source(
+            edit,
+            "package a; class Price { static int value() { return 1; } }",
+        );
+        graph.source(
+            "src/main/java/a/Rule.java",
+            "package a; interface Rule { int apply(); }",
+        );
+        let internal = "src/main/java/a/Bulk.java";
+        graph.source(
+            internal,
+            "package a; class Bulk implements Rule {
+            Bulk(int amount) {} public int apply() { return Price.value(); }
+        }",
+        );
+        graph.source(
+            "src/main/java/a/Factory.java",
+            "package a; class Factory { static Rule bulk() { return new Bulk(1); } }",
+        );
+        graph.source(
+            "src/test/java/a/FactoryTest.java",
+            "package a; class FactoryTest { int test() { return Factory.bulk().apply(); } }",
+        );
+        graph.source(
+            "src/test/java/a/OtherTest.java",
+            "package a; class OtherTest { int test() { Rule r = () -> 2; return r.apply(); } }",
+        );
+        let Some(mut classes) = compile(graph.temp.path()) else {
+            return;
+        };
+        let impact = |classes: &[Class], path: &str, explicit| {
+            without_reasons(
+                affected_with(
+                    classes,
+                    &BTreeSet::from([path.to_owned()]),
+                    &BTreeSet::new(),
+                    graph.temp.path(),
+                    None,
+                    explicit,
+                )
+                .unwrap(),
+            )
+        };
+        let both = tests(&["a.FactoryTest", "a.OtherTest"], &[]);
+        assert_eq!(impact(&classes, edit, false), both);
+        assert_eq!(
+            impact(&classes, edit, true),
+            tests(&["a.FactoryTest"], &["a.OtherTest"])
+        );
+        assert_eq!(impact(&classes, internal, true), both);
+        let bulk = classes.iter().position(|c| c.name == "a/Bulk").unwrap();
+        classes[bulk].requires_construction = false;
+        assert_eq!(impact(&classes, edit, true), both);
+        classes[bulk].requires_construction = true;
+        classes[bulk]
+            .member_annotations
+            .insert("jakarta/inject/Inject".into());
+        assert_eq!(impact(&classes, edit, true), both);
+        classes[bulk].member_annotations.clear();
+        classes
+            .iter_mut()
+            .find(|c| c.name == "a/Factory")
+            .unwrap()
+            .calls
+            .clear();
+        assert_eq!(impact(&classes, edit, true), both);
+    }
+
+    #[test]
+    fn direct_super_calls_do_not_reach_siblings_but_virtual_calls_still_do() {
+        let mut graph = Graph::new(Vec::new());
+        let base = "src/main/java/a/Base.java";
+        graph.source(
+            base,
+            "package a; public class Base { public void close() {} }",
+        );
+        let changed = "src/test/java/t/Changed.java";
+        graph.source(
+            changed,
+            "package t; class Changed extends a.Base { public void close() {} }",
+        );
+        graph.source(
+            "src/test/java/t/Direct.java",
+            "package t; class Direct extends a.Base { public void close() { super.close(); } }",
+        );
+        graph.source("src/test/java/t/Mixed.java",
+            "package t; class Mixed extends a.Base { void test(Object o) { super.close(); ((a.Base)o).close(); } }");
+        graph.source("src/test/java/t/Loads.java",
+            "package t; class Loads extends a.Base { void test() { java.util.ServiceLoader.load(a.Base.class); } }");
+        graph.source("src/test/java/t/Handle.java",
+            "package t; class Handle extends a.Base { void test() { super.close(); java.util.function.Consumer<a.Base> c = a.Base::close; } }");
+        let Some(classes) = compile(graph.temp.path()) else {
+            return;
+        };
+        graph.classes = classes;
+        assert_eq!(
+            graph.impact(&[changed]),
+            tests(
+                &["t.Changed", "t.Handle", "t.Loads", "t.Mixed"],
+                &["t.Direct"]
+            )
+        );
+        assert_eq!(
+            graph.impact(&[base]),
+            tests(
+                &["t.Changed", "t.Direct", "t.Handle", "t.Loads", "t.Mixed"],
+                &[]
+            )
+        );
     }
 
     #[test]
@@ -2359,11 +2665,7 @@ mod tests {
         assert_eq!(
             reasons,
             BTreeMap::from([
-                (
-                    "t.ArchTest".into(),
-                    "t.ArchTest → com.tngtech.archunit.junit.AnalyzeClasses (scans for classes)"
-                        .into()
-                ),
+                ("t.ArchTest".into(), "t.ArchTest (scans for classes)".into()),
                 (
                     "t.ParamTest".into(),
                     "t.ParamTest → a.Factory (changed)".into()

@@ -1,0 +1,778 @@
+{
+  "date": "2026-12-16",
+  "sieve_base": "d3f8839a967a8a7a3f735bf4a7d7c405efd2cea1",
+  "sieve_release_sha256": "0a4b27ed390998c7e8ee0e5723948ff2e108a0cd01a911c222f81356de208da1",
+  "jdk": "Temurin 17.0.21.1+2",
+  "projects": {
+    "jhy/jsoup": {
+      "revision": "d90d57521d931db7bf7ee464a4c0a1a9293db088",
+      "stars": 11433,
+      "main_sources": 105,
+      "build_version": "3.9.16",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "maven",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "80ac0ffb6f1b72ea89d068050243f4d2cfd633d7",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 76,
+        "cases": 2648,
+        "skipped": 0
+      },
+      "upstream_fix": "659b7d27d32a9bbe082bcc19224693bc1e957b4d",
+      "production_edit": {
+        "changed": [
+          "src/main/java/org/jsoup/nodes/Document.java",
+          "src/main/java/org/jsoup/nodes/Element.java"
+        ],
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; src/main/java/org/jsoup/nodes/Element.java may have lost a discovery annotation",
+        "full": {
+          "exit": 1,
+          "classes": 76,
+          "cases": 2648,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 76,
+          "cases": 2648,
+          "skipped": 0
+        },
+        "failures_in_both": {
+          "org.jsoup.nodes.DocumentTest": {
+            "fail": [
+              "cloneHasIndependentChildElements"
+            ]
+          },
+          "org.jsoup.nodes.ElementTest": {
+            "fail": [
+              "shallowCloneHasIndependentChildElements(boolean)[1]",
+              "shallowCloneHasIndependentChildElements(boolean)[2]"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/java/org/jsoup/nodes/DocumentTest.java"
+        ],
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; src/test/java/org/jsoup/nodes/DocumentTest.java may have lost a discovery annotation",
+        "full": {
+          "exit": 0,
+          "classes": 76,
+          "cases": 2648,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 76,
+          "cases": 2648,
+          "skipped": 0
+        },
+        "renamed_test": "org.jsoup.nodes.DocumentTest.testTitlesPilot",
+        "seconds": {
+          "full": 10.404,
+          "selected": 9.725
+        },
+        "fetch_detected": false
+      }
+    },
+    "stleary/JSON-java": {
+      "revision": "5d39c6f0b75cd16f9ce780445d7966836cd54b5e",
+      "stars": 4730,
+      "main_sources": 26,
+      "build_version": "3.9.16",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "maven",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "88412ef39bf0ba4f4dfb9119c8f6053fb8d4667c",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 22,
+        "cases": 832,
+        "skipped": 6
+      },
+      "upstream_fix": "564acf4eb11e33e449a884c99f622614e869b423",
+      "production_edit": {
+        "changed": [
+          "src/main/java/org/json/JSONPointer.java"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 1,
+          "classes": 22,
+          "cases": 832,
+          "skipped": 6
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 21,
+          "cases": 825,
+          "skipped": 6
+        },
+        "failures_in_both": {
+          "org.json.junit.JSONPointerTest": {
+            "fail": [
+              "uriFragmentEncodesSpaces",
+              "uriFragmentPreservesLiteralPlus",
+              "uriFragmentPreservesUtf8AndPointerEscapes"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/java/org/json/junit/JSONPointerTest.java"
+        ],
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; src/test/java/org/json/junit/JSONPointerTest.java may have lost a discovery annotation",
+        "full": {
+          "exit": 0,
+          "classes": 22,
+          "cases": 832,
+          "skipped": 6
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 22,
+          "cases": 832,
+          "skipped": 6
+        },
+        "renamed_test": "org.json.junit.JSONPointerTest.emptyPointerPilot",
+        "seconds": {
+          "full": 3.105,
+          "selected": 3.327
+        },
+        "fetch_detected": false
+      }
+    },
+    "apache/commons-cli": {
+      "revision": "620582c3e8a5d8545651f283cdbde49bd75176d8",
+      "stars": 394,
+      "main_sources": 36,
+      "build_version": "3.9.16",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "maven",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "75d855456921f27a9cec8f2d45d1a0c8001bd3c3",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 47,
+        "cases": 941,
+        "skipped": 61
+      },
+      "upstream_fix": "e04b9bc29d1a2c3c203b7cd81235fcac9c4ec516",
+      "production_edit": {
+        "changed": [
+          "src/main/java/org/apache/commons/cli/DefaultParser.java"
+        ],
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: src/site/xdoc/release_1_3.xml names org.apache.commons.cli.DefaultParser, which reaches the change",
+        "full": {
+          "exit": 1,
+          "classes": 47,
+          "cases": 941,
+          "skipped": 61
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 47,
+          "cases": 941,
+          "skipped": 61
+        },
+        "failures_in_both": {
+          "org.apache.commons.cli.DefaultParserTest": {
+            "fail": [
+              "testPropertiesDoNotChangeRegisteredOption",
+              "testPropertiesDoNotLeakIntoNextParse",
+              "testPropertiesReuseOptions"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/java/org/apache/commons/cli/DefaultParserTest.java"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 0,
+          "classes": 47,
+          "cases": 941,
+          "skipped": 61
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 4,
+          "cases": 231,
+          "skipped": 61
+        },
+        "renamed_test": "org.apache.commons.cli.DefaultParserTest.testBuilderPilot",
+        "seconds": {
+          "full": 5.622,
+          "selected": 4.352
+        },
+        "fetch_detected": false
+      }
+    },
+    "JodaOrg/joda-time": {
+      "revision": "21de5266d166b555a0cef56343c9c18cfa5c7a01",
+      "stars": 4978,
+      "main_sources": 166,
+      "build_version": "3.9.16",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "maven",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "b017e23f8c9fcaac1c7632bcc564e9aa13f49302",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 128,
+        "cases": 4261,
+        "skipped": 0
+      },
+      "upstream_fix": "6a42a31bcab4fec58c33944b878c54911b787e82",
+      "production_edit": {
+        "changed": [
+          "src/main/java/org/joda/time/format/PeriodFormatterBuilder.java"
+        ],
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: src/changes/changes.xml names org.joda.time.DateTimeZone, which reaches the change",
+        "full": {
+          "exit": 1,
+          "classes": 128,
+          "cases": 4261,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 128,
+          "cases": 4261,
+          "skipped": 0
+        },
+        "report_issue": "Error: Empty or duplicate test identity in XML reports",
+        "failures_in_both": {
+          "org.joda.time.format.TestPeriodFormatterBuilder": {
+            "fail": [
+              "testPrintToWriterNegativeFractionalSeconds",
+              "testPrintToWriterNegativeFractionalSecondsOptionalMillis"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/java/org/joda/time/format/TestPeriodFormatterBuilder.java"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 0,
+          "classes": 128,
+          "cases": 4261,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 128,
+          "cases": 4261,
+          "skipped": 0
+        },
+        "report_issue": "Error: Empty or duplicate test identity in XML reports",
+        "renamed_test": "org.joda.time.format.TestPeriodFormatterBuilder.testFormatYearsPilot",
+        "seconds": {
+          "full": 5.898,
+          "selected": 6.04
+        },
+        "fetch_detected": false
+      }
+    },
+    "FasterXML/jackson-module-kotlin": {
+      "revision": "c72fc4e1a886158b4ae1e7b8a4be37caf7024b7d",
+      "stars": 1185,
+      "main_sources": 23,
+      "build_version": "3.9.16",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "maven",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "3686dcb82c855035c726d51eeea893f784426d39",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 239,
+        "cases": 691,
+        "skipped": 3
+      },
+      "upstream_fix": "d7d69660046c29b670c21dd7854fe60cf11637d5",
+      "production_edit": {
+        "changed": [
+          "src/main/kotlin/com/fasterxml/jackson/module/kotlin/KotlinSerializers.kt"
+        ],
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: src/main/resources/META-INF/services/com.fasterxml.jackson.databind.Module names com.fasterxml.jackson.module.kotlin.KotlinModule, which reaches the change",
+        "full": {
+          "exit": 1,
+          "classes": 239,
+          "cases": 691,
+          "skipped": 3
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 239,
+          "cases": 691,
+          "skipped": 3
+        },
+        "failures_in_both": {
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersJsonFormatVisitorTest": {
+            "fail": [
+              "UByte is an integer",
+              "UInt is an integer",
+              "ULong is an integer",
+              "UShort is an integer"
+            ]
+          },
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersTypeInfoTest": {
+            "error": [
+              "JsonTypeInfo on collection contents",
+              "applied to nullable declared property under EVERYTHING"
+            ]
+          },
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersTypeInfoTest$ForUByte": {
+            "error": [
+              "JsonTypeInfo as property - round trip",
+              "JsonTypeInfo as property - type id is written",
+              "JsonTypeInfo as wrapper object - round trip",
+              "JsonTypeInfo as wrapper object - type id is written",
+              "default typing - round trip",
+              "default typing - type id is written"
+            ]
+          },
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersTypeInfoTest$ForUInt": {
+            "error": [
+              "JsonTypeInfo as property - round trip",
+              "JsonTypeInfo as property - type id is written",
+              "JsonTypeInfo as wrapper object - round trip",
+              "JsonTypeInfo as wrapper object - type id is written",
+              "default typing - round trip",
+              "default typing - type id is written"
+            ]
+          },
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersTypeInfoTest$ForULong": {
+            "error": [
+              "JsonTypeInfo as property - round trip",
+              "JsonTypeInfo as property - type id is written",
+              "JsonTypeInfo as wrapper object - round trip",
+              "JsonTypeInfo as wrapper object - type id is written",
+              "default typing - round trip",
+              "default typing - type id is written"
+            ]
+          },
+          "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersTypeInfoTest$ForUShort": {
+            "error": [
+              "JsonTypeInfo as property - round trip",
+              "JsonTypeInfo as property - type id is written",
+              "JsonTypeInfo as wrapper object - round trip",
+              "JsonTypeInfo as wrapper object - type id is written",
+              "default typing - round trip",
+              "default typing - type id is written"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/kotlin/com/fasterxml/jackson/module/kotlin/test/UnsignedNumbersJsonFormatVisitorTest.kt"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 0,
+          "classes": 239,
+          "cases": 691,
+          "skipped": 3
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 1,
+          "cases": 4,
+          "skipped": 0
+        },
+        "renamed_test": "com.fasterxml.jackson.module.kotlin.test.UnsignedNumbersJsonFormatVisitorTest.UByte is an integerPilot",
+        "seconds": {
+          "full": 23.509,
+          "selected": 20.147
+        },
+        "fetch_detected": false
+      }
+    },
+    "spring-petclinic/spring-petclinic-kotlin": {
+      "revision": "c8a715b8d1f4cf03b4fee687ea61eed0f3dd26ae",
+      "stars": 397,
+      "main_sources": 24,
+      "build_version": "9.6.1",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "gradle",
+        "modules": {
+          ".": []
+        },
+        "build_fingerprint": "ea2cb2fb4a5acdc912394f29ac6af0337a7ae49b",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 13,
+        "cases": 54,
+        "skipped": 0
+      },
+      "production_edit": {
+        "changed": [
+          "src/main/kotlin/org/springframework/samples/petclinic/owner/PetTypeFormatter.kt"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 1,
+          "classes": 13,
+          "cases": 54,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 7,
+          "cases": 39,
+          "skipped": 0
+        },
+        "failures_in_both": {
+          "org.springframework.samples.petclinic.owner.PetControllerTest": {
+            "fail": [
+              "testInitCreationForm()",
+              "testInitUpdateForm()",
+              "testProcessCreationFormDoesNotBindOwnerFields()",
+              "testProcessCreationFormHasErrors()",
+              "testProcessCreationFormSuccess()",
+              "testProcessUpdateFormHasErrors()",
+              "testProcessUpdateFormSuccess()"
+            ]
+          },
+          "org.springframework.samples.petclinic.owner.PetTypeFormatterTest": {
+            "fail": [
+              "shouldParse()",
+              "shouldThrowParseException()"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "src/test/kotlin/org/springframework/samples/petclinic/owner/PetTypeFormatterTest.kt"
+        ],
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "full": {
+          "exit": 0,
+          "classes": 13,
+          "cases": 54,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 1,
+          "cases": 3,
+          "skipped": 0
+        },
+        "renamed_test": "org.springframework.samples.petclinic.owner.PetTypeFormatterTest.shouldParsePilot()",
+        "seconds": {
+          "full": 8.816,
+          "selected": 3.232
+        },
+        "fetch_detected": false
+      }
+    },
+    "kotlin-orm/ktorm": {
+      "revision": "1f0fd021a2a5679dd0ea066aed147973c695e77f",
+      "stars": 2340,
+      "main_sources": 133,
+      "build_version": "8.13",
+      "tasks": [
+        "clean",
+        ":ktorm-core:test",
+        ":ktorm-support-sqlite:test"
+      ],
+      "impact": {
+        "tool": "gradle",
+        "modules": {
+          ".": [],
+          "ktorm-core": [],
+          "ktorm-global": [
+            "ktorm-core"
+          ],
+          "ktorm-jackson": [
+            "ktorm-core"
+          ],
+          "ktorm-ksp-annotations": [
+            "ktorm-core"
+          ],
+          "ktorm-ksp-compiler": [
+            "ktorm-core",
+            "ktorm-ksp-annotations",
+            "ktorm-ksp-spi"
+          ],
+          "ktorm-ksp-compiler-maven-plugin": [
+            "ktorm-jackson",
+            "ktorm-ksp-compiler"
+          ],
+          "ktorm-ksp-spi": [],
+          "ktorm-support-mysql": [
+            "ktorm-core",
+            "ktorm-jackson"
+          ],
+          "ktorm-support-oracle": [
+            "ktorm-core"
+          ],
+          "ktorm-support-postgresql": [
+            "ktorm-core",
+            "ktorm-jackson"
+          ],
+          "ktorm-support-sqlite": [
+            "ktorm-core"
+          ],
+          "ktorm-support-sqlserver": [
+            "ktorm-core"
+          ]
+        },
+        "build_fingerprint": "9024fbb04c6d8bac17667ecf68375e6702e1b3e6",
+        "shared_tests": [
+          "ktorm-core"
+        ],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 16,
+        "cases": 242,
+        "skipped": 0
+      },
+      "production_edit": {
+        "changed": [
+          "ktorm-support-sqlite/src/main/kotlin/org/ktorm/support/sqlite/SQLiteFormatter.kt"
+        ],
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: buildSrc/src/main/kotlin/ktorm.tuples-codegen.gradle.kts names org.ktorm.dsl.Query, which reaches the change",
+        "full": {
+          "exit": 1,
+          "classes": 16,
+          "cases": 242,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 4,
+          "cases": 59,
+          "skipped": 0
+        },
+        "failures_in_both": {
+          "org.ktorm.support.sqlite.CommonTest": {
+            "fail": [
+              "testLimit",
+              "testLimitWithoutOffset",
+              "testMultiGeneratedKey",
+              "testOffsetWithLimit",
+              "testOffsetWithoutLimit"
+            ]
+          },
+          "org.ktorm.support.sqlite.DmlTest": {
+            "fail": [
+              "testBulkInsertOrUpdate",
+              "testBulkInsertOrUpdate1",
+              "testBulkInsertOrUpdateOnConflictWhere",
+              "testInsertOrUpdate",
+              "testInsertOrUpdate1",
+              "testInsertOrUpdateOnConflictWhere",
+              "testUpdate"
+            ]
+          },
+          "org.ktorm.support.sqlite.QueryTest": {
+            "fail": [
+              "testUnion"
+            ]
+          },
+          "org.ktorm.support.sqlite.WindowFunctionTest": {
+            "fail": [
+              "testTotalRecords"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "ktorm-support-sqlite/src/test/kotlin/org/ktorm/support/sqlite/CommonTest.kt"
+        ],
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: buildSrc/src/main/kotlin/ktorm.tuples-codegen.gradle.kts names org.ktorm.dsl.Query, which reaches the change",
+        "full": {
+          "exit": 0,
+          "classes": 16,
+          "cases": 242,
+          "skipped": 0
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 4,
+          "cases": 59,
+          "skipped": 0
+        },
+        "renamed_test": "org.ktorm.support.sqlite.CommonTest.testOffsetWithLimitPilot",
+        "seconds": {
+          "full": 7.518,
+          "selected": 6.183
+        },
+        "fetch_detected": false
+      }
+    },
+    "square/kotlinpoet": {
+      "revision": "cfacd265062785a143e8540eca275999ff78ad43",
+      "stars": 4159,
+      "main_sources": 68,
+      "build_version": "8.13",
+      "tasks": [
+        "clean",
+        "test"
+      ],
+      "impact": {
+        "tool": "gradle",
+        "modules": {
+          ".": [],
+          "interop": [],
+          "interop/javapoet": [
+            "kotlinpoet"
+          ],
+          "interop/kotlinx-metadata": [
+            "kotlinpoet"
+          ],
+          "interop/ksp": [
+            "kotlinpoet"
+          ],
+          "interop/ksp/test-processor": [
+            "interop/ksp",
+            "kotlinpoet"
+          ],
+          "kotlinpoet": []
+        },
+        "build_fingerprint": "644f7a9a84a64c5da13246cfcbcae49a91e042d6",
+        "shared_tests": [],
+        "class_level": true
+      },
+      "baseline": {
+        "exit": 0,
+        "classes": 40,
+        "cases": 1012,
+        "skipped": 67
+      },
+      "upstream_fix": "bf6212e4082a700d72179d265f5785e58eb6bb75",
+      "production_edit": {
+        "changed": [
+          "kotlinpoet/src/main/java/com/squareup/kotlinpoet/CodeWriter.kt"
+        ],
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; kotlinpoet/src/main/java/com/squareup/kotlinpoet/CodeWriter.kt may have lost a discovery annotation",
+        "full": {
+          "exit": 1,
+          "classes": 40,
+          "cases": 1012,
+          "skipped": 67
+        },
+        "selected": {
+          "exit": 1,
+          "classes": 40,
+          "cases": 1012,
+          "skipped": 67
+        },
+        "failures_in_both": {
+          "com.squareup.kotlinpoet.KotlinPoetTest": {
+            "fail": [
+              "nestedClassesWithConflictingAutoGeneratedImports",
+              "nestedClassesWithConflictingManuallySuppliedImports"
+            ]
+          }
+        }
+      },
+      "test_edit": {
+        "changed": [
+          "kotlinpoet/src/test/java/com/squareup/kotlinpoet/KotlinPoetTest.kt"
+        ],
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; kotlinpoet/src/test/java/com/squareup/kotlinpoet/KotlinPoetTest.kt may have lost a discovery annotation",
+        "full": {
+          "exit": 0,
+          "classes": 40,
+          "cases": 1012,
+          "skipped": 67
+        },
+        "selected": {
+          "exit": 0,
+          "classes": 32,
+          "cases": 857,
+          "skipped": 40
+        },
+        "renamed_test": "com.squareup.kotlinpoet.KotlinPoetTest.topLevelMembersRetainOrderPilot",
+        "seconds": {
+          "full": 21.117,
+          "selected": 14.812
+        },
+        "fetch_detected": false
+      }
+    }
+  }
+}

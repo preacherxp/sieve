@@ -1,5 +1,5 @@
 //! Changed Java and Kotlin sources whose code did not change: only their comments, Javadoc,
-//! indentation or line breaks differ from the comparison base. Their bytecode is the same
+//! indentation or Java line breaks differ from the comparison base. Their bytecode is the same
 //! apart from line numbers, so class-level selection does not count them as changes.
 use crate::Result;
 use std::{
@@ -8,52 +8,49 @@ use std::{
     process::Command,
 };
 
-/// The changed `sources` whose code equals the version at `base`. Anything this cannot decide,
-/// such as a file added since the base or an unreadable version, counts as changed.
-pub fn unchanged(workspace: &Path, base: &str, sources: &BTreeSet<String>) -> BTreeSet<String> {
-    sources
-        .iter()
-        .filter(|path| {
-            let kotlin = path.ends_with(".kt");
-            if !(kotlin || path.ends_with(".java")) {
-                return false;
-            }
-            let (Ok(after), Ok(before)) = (
-                std::fs::read_to_string(workspace.join(path)),
-                at_base(workspace, base, path),
-            ) else {
-                return false;
-            };
-            same_code(&before, &after, kotlin)
-        })
-        .cloned()
-        .collect()
+#[derive(Default)]
+pub struct Comparison {
+    pub unchanged: BTreeSet<String>,
+    pub stable_constants: BTreeSet<String>,
+    pub annotation_fallback: Option<String>,
 }
 
-/// The changed Java `sources` whose `final` declarations equal the base's. A constant's value
-/// comes from its own declaration and the constants it names; with every `final` statement of
-/// the file unchanged, the classes compiled from it copy no new value into other classes,
-/// and the search for sources naming its constants can be skipped. A changed constant of
-/// another class still reaches it through that class's search.
-pub fn stable_constants(
-    workspace: &Path,
-    base: &str,
-    sources: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    sources
-        .iter()
-        .filter(|path| path.ends_with(".java"))
-        .filter(|path| {
-            let (Ok(after), Ok(before)) = (
-                std::fs::read_to_string(workspace.join(path)),
-                at_base(workspace, base, path),
-            ) else {
-                return false;
-            };
-            matches!((final_statements(&before), final_statements(&after)), (Some(a), Some(b)) if a == b)
-        })
-        .cloned()
-        .collect()
+/// Read each base source once. An annotation that disappears can erase the only
+/// evidence that a framework used to discover a class, e.g. a Spring event listener.
+pub fn compare(workspace: &Path, base: &str, sources: &BTreeSet<String>) -> Comparison {
+    let mut result = Comparison::default();
+    for path in sources {
+        let kotlin = path.ends_with(".kt");
+        if !(kotlin || path.ends_with(".java")) {
+            continue;
+        }
+        let (Ok(after), Ok(before)) = (
+            std::fs::read_to_string(workspace.join(path)),
+            at_base(workspace, base, path),
+        ) else {
+            continue;
+        };
+        let (Some(old), Some(new)) = (code(&before, kotlin), code(&after, kotlin)) else {
+            if before.contains('@') || (!kotlin && before.contains("\\u")) {
+                result.annotation_fallback = Some(format!("cannot verify annotations in {path}"));
+            }
+            continue;
+        };
+        if old.text == new.text {
+            result.unchanged.insert(path.clone());
+        } else if let Some((name, _)) = old
+            .annotations
+            .iter()
+            .find(|(name, count)| new.annotations.get(*name).copied().unwrap_or(0) < **count)
+        {
+            result.annotation_fallback = Some(format!("{path} lost an occurrence of @{name}"));
+        } else if !kotlin
+            && matches!((final_statements(&old.text), final_statements(&new.text)), (Some(a), Some(b)) if a == b)
+        {
+            result.stable_constants.insert(path.clone());
+        }
+    }
+    result
 }
 
 /// The comment-free statements of a Java source that declare something `final`, counted.
@@ -63,8 +60,7 @@ fn final_statements(text: &str) -> Option<BTreeMap<String, usize>> {
     if text.contains("lombok") {
         return None;
     }
-    let code = code(text, false)?;
-    let b = code.as_bytes();
+    let b = text.as_bytes();
     let mut statements = BTreeMap::new();
     let mut finish = |statement: &[u8]| -> Option<()> {
         let statement = std::str::from_utf8(statement).ok()?.trim();
@@ -110,32 +106,51 @@ fn at_base(workspace: &Path, base: &str, path: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Whether two versions of a source differ only in comments and whitespace outside literals.
-pub fn same_code(before: &str, after: &str, kotlin: bool) -> bool {
-    matches!((code(before, kotlin), code(after, kotlin)), (Some(a), Some(b)) if a == b)
+#[derive(PartialEq)]
+struct Code {
+    text: String,
+    annotations: BTreeMap<String, usize>,
 }
 
-/// The source without comments, each whitespace run outside literals collapsed to one space.
-/// `None` when the lexer cannot be sure of that reading: Unicode escapes, which Java decodes
-/// before it finds comments, Kotlin string templates, and unterminated comments or literals.
-fn code(text: &str, kotlin: bool) -> Option<String> {
-    if text.contains("\\u") {
-        return None;
-    }
+fn escaped(prefix: &str) -> bool {
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Collapse whitespace outside literals, keeping Kotlin statement boundaries.
+/// `None` when escape processing or nested template syntax could change token boundaries.
+fn code(text: &str, kotlin: bool) -> Option<Code> {
+    // Account for every Unicode escape. Java translates them before lexing.
+    let mut escapes = text.matches("\\u").count();
+    let mut check_escapes = |fragment: &str| -> Option<()> {
+        if escapes == 0 {
+            return Some(());
+        }
+        for (at, _) in fragment.match_indices("\\u") {
+            escapes -= 1;
+            // An even run of backslashes spells literal text, e.g. "\\u must be followed by ...".
+            if !kotlin && escaped(&fragment[..at]) {
+                continue;
+            }
+            let value = u16::from_str_radix(fragment.get(at + 2..at + 6)?, 16).ok()?;
+            if value < 128 && (kotlin || b"\n\r\"'*/\\".contains(&(value as u8))) {
+                return None;
+            }
+        }
+        Some(())
+    };
     let b = text.as_bytes();
     let mut out = Vec::with_capacity(b.len());
-    let mut space = false;
+    let mut annotations = BTreeMap::new();
+    let mut separator = None;
     let mut i = 0;
     while i < b.len() {
         let rest = &b[i..];
+        let start = i;
         if rest.starts_with(b"//") {
-            while i < b.len() && b[i] != b'\n' {
+            while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
                 i += 1;
             }
-            space = true;
-            continue;
-        }
-        if rest.starts_with(b"/*") {
+        } else if rest.starts_with(b"/*") {
             // Kotlin block comments nest; Java's end at the first `*/`.
             let mut depth = 0;
             loop {
@@ -155,20 +170,38 @@ fn code(text: &str, kotlin: bool) -> Option<String> {
                     i += 1;
                 }
             }
-            space = true;
+        }
+        if i != start {
+            check_escapes(&text[start..i])?;
+            separator.get_or_insert(b' ');
             continue;
         }
         if b[i].is_ascii_whitespace() {
-            space = true;
+            if kotlin && matches!(b[i], b'\n' | b'\r') {
+                separator = Some(b'\n');
+            } else {
+                separator.get_or_insert(b' ');
+            }
             i += 1;
             continue;
         }
-        if space && !out.is_empty() {
-            out.push(b' ');
+        if let Some(sep) = separator.take().filter(|_| !out.is_empty()) {
+            out.push(sep);
         }
-        space = false;
+        if b[i] == b'@' {
+            let name = text[i + 1..]
+                .trim_start()
+                .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':')))
+                .next()?;
+            *annotations.entry(name.to_owned()).or_default() += 1;
+        }
         let end = if rest.starts_with(b"\"\"\"") {
-            let close = find(b, i + 3, b"\"\"\"")?;
+            let close = if kotlin {
+                // Backslashes do not escape quotes in a raw Kotlin string.
+                i + 3 + text[i + 3..].find("\"\"\"")?
+            } else {
+                find(b, i + 3, b"\"\"\"")?
+            };
             // A raw string may end in more quotes, which belong to its content.
             if kotlin && b.get(close + 3) == Some(&b'"') {
                 return None;
@@ -179,13 +212,36 @@ fn code(text: &str, kotlin: bool) -> Option<String> {
         } else {
             i + 1
         };
-        if kotlin && b[i] == b'"' && b[i..end].windows(2).any(|w| w == b"${") {
-            return None;
+        if matches!(b[i], b'"' | b'\'') {
+            let literal = &text[i..end];
+            check_escapes(literal)?;
+            if kotlin && b[i] == b'"' {
+                let raw = literal.starts_with("\"\"\"");
+                for (offset, _) in literal.match_indices("${") {
+                    if !raw && escaped(&literal[..offset]) {
+                        continue;
+                    }
+                    let (expression, _) = literal[offset + 2..].split_once('}')?;
+                    if !matches!(expression, "'$'" | "'\"'")
+                        && !expression
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_.():".contains(&c))
+                    {
+                        return None;
+                    }
+                }
+            }
         }
         out.extend_from_slice(&b[i..end]);
         i = end;
     }
-    String::from_utf8(out).ok()
+    if escapes != 0 {
+        return None;
+    }
+    Some(Code {
+        text: String::from_utf8(out).ok()?,
+        annotations,
+    })
 }
 
 /// The index of `needle` at or after `from`, outside backslash escapes.
@@ -222,6 +278,42 @@ fn literal(b: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn same_code(before: &str, after: &str, kotlin: bool) -> bool {
+        matches!((code(before, kotlin), code(after, kotlin)), (Some(a), Some(b)) if a == b)
+    }
+
+    #[test]
+    fn literal_contents_do_not_hide_annotation_removals() {
+        for (literal, kotlin) in [
+            (r#""\u4e2d \uD83D\uDCA9""#, false),
+            (r#""\u0000\u000B" /* \u00A0 */"#, false),
+            (r#""\\u must be followed by digits" // \u00ff"#, false),
+            (r#""${this.name} ${items.map(::escape)}""#, true),
+            (r#""""${args}""""#, true),
+            (r#""""${'$'}name ${'"'}""""#, true),
+            (r#""\${some literal text}""#, true),
+        ] {
+            let annotated = format!("@EventListener {literal}");
+            let before = code(&annotated, kotlin).unwrap();
+            let after = code(literal, kotlin).unwrap();
+            assert_eq!(before.annotations["EventListener"], 1);
+            assert!(after.annotations.is_empty());
+            assert!(!same_code(literal, "\"different\"", kotlin));
+        }
+        for uncertain in [
+            r#""\u0022 //""#,
+            r#""\u005c""#,
+            r#"@\u4e2d "ok""#,
+            r#""\\\u0022 //""#,
+            r"/* \u002a/ @Marker */",
+            r"// \u000d @Marker",
+        ] {
+            assert!(code(uncertain, false).is_none());
+        }
+        assert!(code(r#""${run { @Marker f() }}""#, true).is_none());
+        assert!(code(r#""\\${f("x")}""#, true).is_none());
+    }
 
     #[test]
     fn comments_and_layout_are_not_code() {
@@ -269,7 +361,8 @@ mod tests {
     #[test]
     fn constants_are_stable_only_while_every_final_statement_is() {
         let base = "class Limits {\n    private static final int BASE = 10;\n    public static final int MAX = BASE * 2;\n    static final String SEP = \"a;b\";\n    int twice(int x) { return x * 2; }\n}\n";
-        let stable = |after: &str| final_statements(base) == final_statements(after);
+        let statements = |text: &str| final_statements(&code(text, false).unwrap().text);
+        let stable = |after: &str| statements(base) == statements(after);
         // A method body changes no constant.
         assert!(stable(&base.replace("return x * 2;", "return x + x;")));
         assert!(stable(
@@ -312,5 +405,12 @@ mod tests {
             false
         ));
         assert!(!same_code("fun `a  b`() = 1", "fun `a b`() = 1", true));
+        let charge = "val total = fee + weight";
+        assert!(!same_code(charge, "val total = fee\n    + weight", true));
+        assert!(same_code(
+            "val x = 1\nreturn x",
+            "val x = 1 // note\r\n  return x",
+            true
+        ));
     }
 }

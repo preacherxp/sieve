@@ -426,6 +426,8 @@ pub fn plant(
             "not_compiling": tried,
             "full_failed": reference.failed,
             "selected_failed": chosen.failed,
+            "full_failed_cases": reference.failed_cases,
+            "selected_failed_cases": chosen.failed_cases,
             "full_cases": reference.cases,
             "selected_cases": chosen.cases,
             "detected": !reference.failed.is_empty(),
@@ -741,7 +743,13 @@ impl Runner<'_> {
             command.args(["--executable", executable]);
         }
         command.arg("--").args(self.args());
-        timing::run(&mut command, &log, self.workspace, &self.tool)
+        timing::run(
+            &mut command,
+            &log,
+            self.workspace,
+            &self.tool,
+            options.contains(&"--full"),
+        )
     }
 
     /// The build tool's own full build on the same tree, without `clean`.
@@ -764,7 +772,7 @@ impl Runner<'_> {
                 .args(["-Pimpact.tests=all", "impactTests"]);
         }
         command.args(self.args());
-        timing::run(&mut command, &log, self.workspace, &self.tool)
+        timing::run(&mut command, &log, self.workspace, &self.tool, true)
     }
 }
 

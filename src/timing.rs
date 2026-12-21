@@ -26,7 +26,9 @@ pub struct Timed {
     pub cases: usize,
     pub executed: BTreeSet<String>,
     pub failed: BTreeSet<String>,
-    /// Reports that could not be read, so that `failed` may be incomplete.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub failed_cases: BTreeSet<crate::reports::FailedCase>,
+    /// Unreadable reports or a full JVM reference without executed cases.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_error: Option<String>,
     /// What the build fetched first; a run that fetched compares unfairly with one that did not.
@@ -50,12 +52,19 @@ pub(crate) fn missed(reference: &Timed, selected: &Timed) -> BTreeSet<String> {
         .difference(&selected.failed)
         .cloned()
         .collect();
+    // Keep the class diagnostic for a wholly missed class. A red sibling cannot
+    // stand in for the reference failure, even if both commands returned 1.
+    for (class, name, outcome) in reference.failed_cases.difference(&selected.failed_cases) {
+        if selected.failed.contains(class) {
+            missed.insert(format!("{class}#{name} ({outcome})"));
+        }
+    }
     if reference.exit != Some(0) && selected.exit == Some(0) {
         missed.insert("<the reference build failed; the selected build passed>".into());
     }
     for (run, timed) in [("reference", reference), ("selected", selected)] {
         if let Some(error) = &timed.report_error {
-            missed.insert(format!("<unreadable {run} reports: {error}>"));
+            missed.insert(format!("<{run} report error: {error}>"));
         }
         if timed.exit.is_none() {
             missed.insert(format!("<inconclusive {run} build: terminated>"));
@@ -215,7 +224,13 @@ fn compile_failure(line: &str) -> bool {
 }
 
 /// Runs `command`, timestamping its output lines into `log`, and reads the test reports.
-pub fn run(command: &mut Command, log: &Path, workspace: &Path, tool: &str) -> Result<Timed> {
+pub fn run(
+    command: &mut Command,
+    log: &Path,
+    workspace: &Path,
+    tool: &str,
+    reference: bool,
+) -> Result<Timed> {
     clear_reports(workspace)?;
     let args: Vec<String> = command
         .get_args()
@@ -264,6 +279,23 @@ pub fn run(command: &mut Command, log: &Path, workspace: &Path, tool: &str) -> R
     let (context_seconds, container_seconds) = startups(&lines);
     let cold_start = probe.finish(lines.iter().map(|(_, line)| line.as_str()));
     let (reports, report_error) = match crate::reports::read_reports(workspace, tool) {
+        Ok(reports) if !reports.flaky_cases.is_empty() => {
+            let cases = reports
+                .flaky_cases
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            (reports, Some(format!("passed only on retry: {cases}")))
+        }
+        Ok(reports)
+            if reference && !crate::js::is_js(tool) && status.success() && reports.cases == 0 =>
+        {
+            (
+                reports,
+                Some("no executed test cases in the full reference".into()),
+            )
+        }
         Ok(reports) => (reports, None),
         Err(error) => (Default::default(), Some(error.to_string())),
     };
@@ -277,6 +309,7 @@ pub fn run(command: &mut Command, log: &Path, workspace: &Path, tool: &str) -> R
         cases: reports.cases,
         executed: reports.executed,
         failed: reports.failed,
+        failed_cases: reports.failed_cases,
         report_error,
         cold_start,
         compile_error: lines.iter().any(|(_, l)| compile_failure(l)),

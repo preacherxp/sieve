@@ -234,51 +234,59 @@ fn operands(opcode: u8) -> Result<Option<(usize, usize)>> {
     }))
 }
 
+/// Visits the opcode, optional constant-pool index and remaining operands (no padding).
+pub(crate) fn instructions(
+    code: &[u8],
+    mut visit: impl FnMut(u8, Option<u16>, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut c = Reader { bytes: code, at: 0 };
+    while c.at < code.len() {
+        let opcode = c.u8()?;
+        match operands(opcode)? {
+            Some((size, 0)) => visit(opcode, None, c.take(size)?)?,
+            Some((size, width)) => {
+                let index = if width == 1 { c.u8()? as u16 } else { c.u16()? };
+                visit(opcode, Some(index), c.take(size - width)?)?;
+            }
+            None if opcode == 0xc4 => {
+                let start = c.at;
+                let inner = c.u8()?;
+                c.take(if inner == 0x84 { 4 } else { 2 })?;
+                visit(opcode, None, &code[start..c.at])?;
+            }
+            None => {
+                c.take((4 - c.at % 4) % 4)?;
+                let start = c.at;
+                c.take(4)?;
+                let count = if opcode == 0xaa {
+                    let low = c.u32()? as i32;
+                    let high = c.u32()? as i32;
+                    (high as i64 - low as i64 + 1) * 4
+                } else {
+                    c.u32()? as i64 * 8
+                };
+                c.take(usize::try_from(count).map_err(|_| "Invalid switch")?)?;
+                visit(opcode, None, &code[start..c.at])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hashes a `Code` attribute with constant-pool operands resolved; debug attributes, stack
 /// maps, and type annotations are left out.
 fn code(pool: &Pool, body: &[u8], h: &mut Hasher) -> Result<()> {
     let mut r = Reader { bytes: body, at: 0 };
     h.bytes(r.take(4)?);
     let len = r.u32()? as usize;
-    let code = r.take(len)?;
-    let mut c = Reader { bytes: code, at: 0 };
-    while c.at < code.len() {
-        let pc = c.at;
-        let opcode = c.u8()?;
+    instructions(r.take(len)?, |opcode, index, rest| {
         h.bytes(&[opcode]);
-        match operands(opcode)? {
-            Some((size, 0)) => {
-                h.bytes(c.take(size)?);
-            }
-            Some((size, width)) => {
-                let index = if width == 1 { c.u8()? as u16 } else { c.u16()? };
-                pool.resolve(index, h, 0)?;
-                h.bytes(c.take(size - width)?);
-            }
-            None if opcode == 0xc4 => {
-                let inner = c.u8()?;
-                h.bytes(&[inner])
-                    .bytes(c.take(if inner == 0x84 { 4 } else { 2 })?);
-            }
-            None => {
-                c.take((4 - (pc + 1) % 4) % 4)?;
-                let default = c.take(4)?;
-                h.bytes(default);
-                let count = if opcode == 0xaa {
-                    let low = c.u32()? as i32;
-                    let high = c.u32()? as i32;
-                    h.bytes(&low.to_be_bytes()).bytes(&high.to_be_bytes());
-                    (high as i64 - low as i64 + 1) * 4
-                } else {
-                    let pairs = c.u32()?;
-                    h.bytes(&pairs.to_be_bytes());
-                    pairs as i64 * 8
-                };
-                let count = usize::try_from(count).map_err(|_| "Invalid switch")?;
-                h.bytes(c.take(count)?);
-            }
+        if let Some(index) = index {
+            pool.resolve(index, h, 0)?;
         }
-    }
+        h.bytes(rest);
+        Ok(())
+    })?;
     for _ in 0..r.u16()? {
         h.bytes(r.take(6)?);
         let catch = r.u16()?;

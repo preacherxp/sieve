@@ -16,6 +16,18 @@ use std::{
 
 const DIR: &str = ".sieve";
 
+/// Jupiter method name to project method hits. The empty key is shared setup or teardown.
+type Cases = BTreeMap<String, BTreeSet<String>>;
+
+/// Store-wide scans need only the external inputs, not every test method's hits.
+#[derive(Deserialize)]
+struct RecordInputs {
+    snapshot: String,
+    #[serde(default)]
+    classpath: String,
+    files: BTreeMap<String, String>,
+}
+
 /// What one test class did across its passing runs since the class itself last changed.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
@@ -36,6 +48,8 @@ struct Record {
     snapshot: String,
     /// `owner#name(descriptor)` to body hash.
     methods: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cases: Cases,
     /// Workspace-relative path to content hash; `-` for a file that did not exist.
     files: BTreeMap<String, String>,
     /// Digest of the test class path's jars when the record was last extended.
@@ -91,6 +105,8 @@ struct Raw {
     selection_note: String,
     errors: Vec<String>,
     dropped: Vec<String>,
+    #[serde(default)]
+    dropped_methods: BTreeSet<String>,
     /// Jars of the test class path outside the workspace.
     #[serde(default)]
     classpath: Vec<String>,
@@ -103,6 +119,8 @@ struct RawTest {
     passed: bool,
     spring: bool,
     methods: Vec<String>,
+    #[serde(default)]
+    cases: Cases,
     files: Vec<String>,
 }
 
@@ -111,6 +129,8 @@ struct RawTest {
 struct Summary {
     ran: BTreeSet<String>,
     dropped: BTreeSet<String>,
+    #[serde(default)]
+    dropped_methods: BTreeSet<String>,
     notes: Vec<String>,
     #[serde(default)]
     reliable: bool,
@@ -501,6 +521,83 @@ impl Current {
             .get(&test.replace('.', "/"))
             .is_some_and(|&i| self.context[i])
     }
+
+    /// Require the entire declared inventory, not just the leaves a launcher happened to run.
+    fn case_inventory(&self, test: &str) -> Option<BTreeSet<String>> {
+        let owner = test.replace('.', "/");
+        let class = self.class(&owner)?;
+        if self.context_test(test)
+            || class.supers.iter().any(|s| s != "java/lang/Object")
+            || class
+                .annotations
+                .iter()
+                .any(|a| a.name != "kotlin/Metadata")
+            || test.contains(['#', '\r', '\n'])
+        {
+            return None;
+        }
+        let mut cases = BTreeSet::new();
+        for (key, member) in &self.digests.get(&owner)?.wired {
+            for annotation in &member.annotations {
+                match annotation.as_str() {
+                    "org/junit/jupiter/api/Test" => {
+                        let name = key.strip_suffix("()V")?;
+                        if name.is_empty() || name.contains(['#', '\r', '\n']) {
+                            return None;
+                        }
+                        cases.insert(name.to_owned());
+                    }
+                    "org/junit/jupiter/api/BeforeEach"
+                    | "org/junit/jupiter/api/AfterEach"
+                    | "org/junit/jupiter/api/DisplayName"
+                    | "org/jetbrains/annotations/NotNull"
+                    | "org/jetbrains/annotations/Nullable" => {}
+                    _ => return None,
+                }
+            }
+        }
+        (cases.len() > 1).then_some(cases)
+    }
+
+    fn case_evidence(
+        &self,
+        test: &str,
+        mut cases: Cases,
+        old: Option<&Record>,
+        omitted: &BTreeSet<&str>,
+    ) -> Option<Cases> {
+        cases.get("")?;
+        let expected = self.case_inventory(test)?;
+        let owner = test.replace('.', "/");
+        for name in &expected {
+            if omitted.contains(name.as_str()) {
+                if cases.contains_key(name) || !old?.passed {
+                    return None;
+                }
+                cases.insert(name.clone(), old?.cases.get(name)?.clone());
+            }
+            let hits = cases.get(name)?;
+            if !hits.contains(&format!("{owner}#{name}()V")) {
+                return None;
+            }
+        }
+        if cases.len() != expected.len() + 1 {
+            return None;
+        }
+        if let Some(old) = old {
+            if old.cases.is_empty() {
+                // Earlier hits with no method attribution remain class-wide.
+                cases.get_mut("")?.extend(old.methods.keys().cloned());
+            } else {
+                for (name, hits) in &old.cases {
+                    if !omitted.contains(name.as_str()) {
+                        cases.get_mut(name)?.extend(hits.iter().cloned());
+                    }
+                }
+            }
+        }
+        Some(cases)
+    }
 }
 
 /// `path` relative to `root`, after resolving `.` and `..` lexically.
@@ -727,6 +824,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     let mut summary = Summary {
         ran: raw.tests.iter().map(|t| t.name.clone()).collect(),
         dropped: raw.dropped.iter().cloned().collect(),
+        dropped_methods: raw.dropped_methods.clone(),
         notes: Vec::new(),
         reliable: false,
     };
@@ -779,7 +877,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
         .iter()
         .map(|(s, h)| (h.as_str(), s.as_str()))
         .collect();
-    for test in &raw.tests {
+    for test in raw.tests {
         let path = record_path(&dir, &test.name);
         let hash = current.test_hash(&test.name);
         let kept = read_json::<Record>(&path).filter(|r| r.test == hash && r.context == context);
@@ -852,8 +950,31 @@ pub fn record(args: Vec<String>) -> Result<u8> {
             );
             spring |= kept.spring;
         }
+        let prefix = format!("{}#", test.name);
+        let omitted: BTreeSet<_> = raw
+            .dropped_methods
+            .iter()
+            .filter_map(|id| id.strip_prefix(&prefix))
+            .collect();
+        let cases = current
+            .case_evidence(&test.name, test.cases, kept.as_ref(), &omitted)
+            .unwrap_or_default();
+        if !omitted.is_empty() && cases.is_empty() {
+            // A partial execution must never certify a sibling whose evidence was lost.
+            summary.reliable = false;
+            if let Some(mut previous) = kept {
+                previous.cases.clear();
+                write_json(&path, &previous)?;
+            }
+            summary.notes.push(format!(
+                "{}: incomplete method evidence; retaining previous hashes",
+                test.name
+            ));
+            continue;
+        }
         let record = Record {
             test: hash,
+            cases,
             passed: true,
             jdk: raw.jdk.clone(),
             context: context.clone(),
@@ -903,7 +1024,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
 fn collect_garbage(dir: &Path) -> Result<()> {
     let mut used = BTreeSet::new();
     for entry in fs::read_dir(dir.join("records"))? {
-        if let Some(record) = read_json::<Record>(&entry?.path()) {
+        if let Some(record) = read_json::<RecordInputs>(&entry?.path()) {
             used.insert(format!("{}.json", record.snapshot));
             used.insert(format!("{}.json", record.classpath));
             for hash in record.files.values() {
@@ -1383,6 +1504,7 @@ fn wiring(then: &Snapshot, now: &Snapshot, current: &Current, workspace: &Path) 
         &current.classes,
         classes::Changes::Classes(&changed),
         workspace,
+        None,
     ) {
         Ok(classes::Impact::Tests { selected, .. }) => {
             for test in selected {
@@ -1807,8 +1929,65 @@ fn context_change(dir: &Path, old: &str, new: &str) -> String {
 }
 
 impl Decider<'_> {
+    /// Only refine a body-change decision. A second changed input can affect a sibling.
+    fn unchanged_cases(&self, test: &str, record: &Record) -> Option<BTreeSet<String>> {
+        let current = &self.current;
+        if record.spring
+            || record.build != current.build
+            || record.resources != current.resources
+            || listing_digest(self.classpath.as_ref()?)? != record.classpath
+            || record
+                .files
+                .iter()
+                .any(|(path, hash)| recorded_hash(self.workspace, path) != *hash)
+        {
+            return None;
+        }
+        let inventory = current.case_inventory(test)?;
+        let shared = record.cases.get("")?;
+        if record.cases.len() != inventory.len() + 1 {
+            return None;
+        }
+        let mut changed = BTreeSet::new();
+        for (key, hash) in &record.methods {
+            if current.method(key)? != hash {
+                let (owner, name) = key.split_once('#')?;
+                if construction(name) || current.class(owner)?.test || shared.contains(key) {
+                    return None;
+                }
+                changed.insert(key);
+            }
+        }
+        let owner = test.replace('.', "/");
+        let mut uncovered = changed.clone();
+        let mut skipped = BTreeSet::new();
+        for name in &inventory {
+            let hits = record.cases.get(name)?;
+            if !hits.contains(&format!("{owner}#{name}()V")) {
+                return None;
+            }
+            if changed.iter().any(|key| hits.contains(*key)) {
+                // A static initializer may have populated state subsequently used by siblings.
+                if hits.iter().any(|key| key.ends_with("#<clinit>()V")) {
+                    return None;
+                }
+                uncovered.retain(|key| !hits.contains(*key));
+            } else {
+                skipped.insert(format!("{test}#{name}"));
+            }
+        }
+        (uncovered.is_empty() && skipped.len() < inventory.len()).then_some(skipped)
+    }
+
     /// Why the test must run, or `None` when its record shows that nothing it used changed.
-    fn check(&mut self, test: &str, record: &Record, jdk: &str, context: &str) -> Option<String> {
+    fn check(
+        &mut self,
+        test: &str,
+        record: &Record,
+        jdk: &str,
+        context: &str,
+        skip: &mut BTreeSet<String>,
+    ) -> Option<String> {
         self.pending = false;
         let current = &self.current;
         if !record.passed {
@@ -1937,6 +2116,11 @@ impl Decider<'_> {
                     continue;
                 }
             }
+            if !record.cases.is_empty() && snapshot.is_some_and(|(then, _)| then == &self.now) {
+                if let Some(unchanged) = self.unchanged_cases(test, record) {
+                    skip.extend(unchanged);
+                }
+            }
             return Some(format!("Changed method: {method}"));
         }
         if current.context_test(test) && !record.spring {
@@ -2020,11 +2204,17 @@ fn statically_unreached(
     // A single module needs no graph fingerprint: build inputs changed since the base select
     // everything anyway.
     let config = Config::read(workspace)?;
-    let (changed, prefix, _) = crate::changed_paths(workspace, base)?;
+    let (changed, prefix, merge_base) = crate::changed_paths(workspace, base)?;
     let selection = config.select(changed, &prefix);
     Ok(match selection.mode {
         "NONE" => Some(current.tests()),
         "MODULES" if !selection.sources.iter().any(|p| config.generated_input(p)) => {
+            if crate::cosmetic::compare(workspace, &merge_base, &selection.sources)
+                .annotation_fallback
+                .is_some()
+            {
+                return Ok(None);
+            }
             match classes::affected(&current.classes, &selection.sources, workspace)? {
                 classes::Impact::Tests { unselected, .. } => Some(unselected),
                 classes::Impact::Fallback(_) => None,
@@ -2140,7 +2330,7 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
                     .map(|(owner, _)| owner)
                     .collect::<BTreeSet<_>>()
                     .len();
-                let reason = decider.check(test, &record, jdk, context);
+                let reason = decider.check(test, &record, jdk, context, &mut skip);
                 // Its last passing run started the context as it is now.
                 let verified = reason.is_none() && !decider.pending;
                 contexts.insert(test.clone(), (components, record.methods.len(), verified));
@@ -2152,7 +2342,7 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
                     }
                 }
             }
-            Some(record) => match decider.check(test, &record, jdk, context) {
+            Some(record) => match decider.check(test, &record, jdk, context, &mut skip) {
                 Some(reason) => reason,
                 None => {
                     skip.insert(test.clone());
@@ -2300,6 +2490,7 @@ fn agent_option(
     session: &str,
     config: &Config,
     portable: bool,
+    test_methods: bool,
 ) -> Result<String> {
     let jar = agent_jar()?;
     let exe = env::current_exe()?.canonicalize()?;
@@ -2320,6 +2511,7 @@ fn agent_option(
             config.record_ignore_properties.join(","),
         ),
         ("portable", portable.to_string()),
+        ("test_methods", test_methods.to_string()),
     ] {
         // Properties files treat backslashes as escapes.
         props += &format!("{key}={}\n", value.replace('\\', "\\\\"));
@@ -2385,7 +2577,7 @@ pub fn env_command(args: Vec<String>) -> Result<u8> {
         // A plain Maven launch has no previously validated wrapper invocation. Its absent
         // records must run even when the caller supplies a green Git base.
         java_options(&agent_option(
-            &workspace, &dir, "select", None, "", "", &config, false
+            &workspace, &dir, "select", None, "", "", &config, false, false
         )?)
     );
     Ok(0)
@@ -2517,7 +2709,7 @@ fn recorded_files(dir: &Path, workspace: &Path) -> String {
         .flatten()
         .flatten()
     {
-        if let Some(record) = read_json::<Record>(&entry.path()) {
+        if let Some(record) = read_json::<RecordInputs>(&entry.path()) {
             files.extend(record.files.into_keys());
         }
     }
@@ -2689,6 +2881,7 @@ fn summarize(dir: &Path, selection: &mut Selection) -> Result<bool> {
                 jvm.extend(summary.ran.iter().chain(&summary.dropped).cloned());
                 ran.extend(summary.ran);
                 dropped.extend(summary.dropped);
+                selection.skipped_methods.extend(summary.dropped_methods);
                 notes.extend(summary.notes);
             }
         }
@@ -2711,13 +2904,23 @@ fn summarize(dir: &Path, selection: &mut Selection) -> Result<bool> {
         }
     }
     dropped.retain(|t| !ran.contains(t));
+    if selection.skipped_methods.iter().any(|id| {
+        id.split_once('#')
+            .is_none_or(|(class, _)| !ran.contains(class))
+    }) {
+        notes.push("Method exclusions without class execution".into());
+        reliable = false;
+    }
     for test in &dropped {
         selection
             .reasons
             .entry(test.clone())
             .or_insert_with(|| "Unchanged test record".into());
     }
-    selection.mode = match (ran.is_empty(), dropped.is_empty()) {
+    selection.mode = match (
+        ran.is_empty(),
+        dropped.is_empty() && selection.skipped_methods.is_empty(),
+    ) {
         // Nothing ran and nothing was dropped: the build stopped before the tests, or has none.
         (true, true) if !decided => "NONE",
         (_, true) => "ALL",
@@ -2744,7 +2947,14 @@ pub struct Levers {
 
 /// Every speed-up changes native build behavior and must be requested explicitly, except
 /// `jgitver` on Maven builds that load it (see `Levers::with_defaults`).
-pub const LEVERS: &[&str] = &["reuse", "jgitver", "mvnd", "repackage"];
+pub const LEVERS: &[&str] = &[
+    "reuse",
+    "jgitver",
+    "mvnd",
+    "repackage",
+    "kotlin-incremental",
+    "test-methods",
+];
 
 /// Whether the Maven build loads the jgitver extension.
 fn uses_jgitver(workspace: &Path) -> bool {
@@ -2803,6 +3013,15 @@ impl Levers {
             "on".to_owned()
         };
         states.insert("reuse".into(), reuse);
+        states.insert(
+            "test-methods".into(),
+            if self.enabled("test-methods") {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+        );
         let jgitver = if !uses_jgitver(workspace) {
             "not used".to_owned()
         } else if self.enabled("jgitver") {
@@ -2813,13 +3032,18 @@ impl Levers {
             "off".to_owned()
         };
         states.insert("jgitver".into(), jgitver);
-        let repackage = if self.enabled("repackage") {
-            args.push("-Dspring-boot.repackage.skip=true".into());
-            "on"
-        } else {
-            "off"
-        };
-        states.insert("repackage".into(), repackage.into());
+        for (lever, arg) in [
+            ("repackage", "-Dspring-boot.repackage.skip=true"),
+            ("kotlin-incremental", "-Dkotlin.compiler.incremental=true"),
+        ] {
+            let state = if self.enabled(lever) {
+                args.push(arg.into());
+                "on"
+            } else {
+                "off"
+            };
+            states.insert(lever.into(), state.into());
+        }
         let mvnd = if !self.enabled("mvnd") {
             "off".to_owned()
         } else if explicit {
@@ -2955,11 +3179,28 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     single_module(config)?;
     let gradle = config.tool == "gradle";
     if gradle {
-        if let Some(lever) = levers.on.iter().find(|l| *l != "reuse") {
+        if let Some(lever) = levers
+            .on
+            .iter()
+            .find(|l| *l != "reuse" && *l != "test-methods")
+        {
             return Err(format!("The {lever} speed-up is for Maven only").into());
         }
     }
     let levers = levers.with_defaults(workspace, gradle);
+    if ci && levers.enabled("test-methods") {
+        return Err("The test-methods speed-up requires local records, not --ci".into());
+    }
+    if levers.enabled("kotlin-incremental")
+        && extra.iter().any(|arg| {
+            arg.trim_start_matches("-D").split('=').next() == Some("kotlin.compiler.incremental")
+        })
+    {
+        return Err(
+            "Set kotlin.compiler.incremental only once: use the speed-up or the Maven property"
+                .into(),
+        );
+    }
     let dir = prepare(workspace)?;
     let _execution = Lock::acquire(&dir, "execution.lock")?;
     let session = format!(
@@ -2982,7 +3223,11 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     let explicit = explicit_tests(&extra);
     let goals = has_goals(&config.tool, &extra);
     let tree = tree(config, workspace)?;
-    let build = build_inputs(workspace)?;
+    let mut build = build_inputs(workspace)?;
+    // Switching compiler modes must clean before the next record decision.
+    if levers.enabled("kotlin-incremental") {
+        build.push_str(":kotlin-incremental");
+    }
     let context = invocation(config, &executable, &extra, &levers, ci)?;
     let mut key = bytecode::Hasher::default();
     key.field(&serde_json::to_vec(&tree)?)
@@ -3078,6 +3323,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         &session,
         config,
         ci,
+        levers.enabled("test-methods"),
     )?;
     let run_dir = dir.join("run");
     fs::remove_dir_all(&run_dir)?;
@@ -3168,7 +3414,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
             unobserved.len()
         );
         selection.tests.extend(unobserved);
-        selection.mode = if selection.skipped.is_empty() {
+        selection.mode = if selection.skipped.is_empty() && selection.skipped_methods.is_empty() {
             "ALL"
         } else {
             "SUBSET"
@@ -3232,8 +3478,9 @@ fn summarize_run(
         .filter(|(_, test)| *test)
         .map(|(dir, _)| dir)
         .collect();
+    // A partial class must not replace its full-suite timing or case count.
     match crate::summary::finish(
-        true,
+        selection.skipped_methods.is_empty(),
         dir,
         workspace,
         &config.tool,
@@ -3243,7 +3490,10 @@ fn summarize_run(
         &test_dirs,
         started.elapsed().as_secs_f64(),
     ) {
-        Ok(summary) => selection.summary = Some(summary),
+        Ok(mut summary) => {
+            summary.cases_total += selection.skipped_methods.len();
+            selection.summary = Some(summary);
+        }
         // The summary is informational: a problem with it never fails the run.
         Err(error) => eprintln!("sieve: no summary: {error}"),
     }
@@ -3474,8 +3724,8 @@ mod tests {
         let summary = |ran: &[&str], dropped: &[&str]| Summary {
             ran: ran.iter().map(|s| s.to_string()).collect(),
             dropped: dropped.iter().map(|s| s.to_string()).collect(),
-            notes: Vec::new(),
             reliable: true,
+            ..Summary::default()
         };
         write_json(
             &run.join("summary-1-5.json"),
@@ -3696,14 +3946,23 @@ mod tests {
         assert!(states.values().all(|s| s == "off"));
         assert!(args.is_empty());
         let (states, args) = apply(Levers {
-            on: BTreeSet::from(["jgitver".into(), "repackage".into()]),
+            on: BTreeSet::from([
+                "jgitver".into(),
+                "repackage".into(),
+                "kotlin-incremental".into(),
+            ]),
             off: BTreeSet::new(),
         });
         assert_eq!(states["jgitver"], "on");
         assert_eq!(states["repackage"], "on");
+        assert_eq!(states["kotlin-incremental"], "on");
         assert_eq!(
             args,
-            ["-Djgitver.skip=true", "-Dspring-boot.repackage.skip=true"]
+            [
+                "-Djgitver.skip=true",
+                "-Dspring-boot.repackage.skip=true",
+                "-Dkotlin.compiler.incremental=true"
+            ]
         );
     }
 

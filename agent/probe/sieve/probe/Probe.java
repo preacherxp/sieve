@@ -43,6 +43,11 @@ public final class Probe {
         current.hit(id);
     }
 
+    // Library use is class-wide, including the Gradle worker's own background traffic.
+    public static void library(int id) {
+        current.markHit(id);
+    }
+
     public static void context(Object factory, Bucket bucket) {
         synchronized (SINGLETONS) {
             SINGLETONS.put(factory, bucket);
@@ -92,7 +97,8 @@ public final class Probe {
     /** A Spring interceptor or argument resolver can return or reject a call before its body. */
     public static void invocation(java.lang.reflect.Method method, Object target) {
         try {
-            if (method.getDeclaringClass().isInterface() && target != null) {
+            // Spring Data can implement a repository method on the proxy alone.
+            if (method.getDeclaringClass().isInterface() && method.getDeclaringClass().isInstance(target)) {
                 java.lang.reflect.Method resolved = target.getClass().getMethod(method.getName(), method.getParameterTypes());
                 if (!java.lang.reflect.Proxy.isProxyClass(resolved.getDeclaringClass())) {
                     method = resolved;

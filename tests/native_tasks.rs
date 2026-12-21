@@ -3,6 +3,13 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use support::*;
 
+fn tools() -> impl Iterator<Item = &'static str> {
+    ["maven", "gradle"].into_iter().filter(|tool| {
+        std::env::var("IMPACT_TOOL")
+            .map_or(true, |requested| requested == "both" || requested == *tool)
+    })
+}
+
 fn project(root: &Path, tool: &str, policy: bool) {
     write(root, ".gitignore", "**/target/\n**/build/\n**/.gradle/\n");
     write(
@@ -141,11 +148,133 @@ fn executed(root: &Path, tool: &str) -> Value {
 
 #[test]
 #[ignore = "requires Java 17+, Maven and Gradle"]
+fn explicit_construction_preserves_a_failure_through_an_internal_callback() {
+    for tool in tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        project(&root, tool, false);
+        let config = root.join("impact.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["explicit_construction"] = json!(true);
+        fs::write(&config, serde_json::to_vec(&settings).unwrap()).unwrap();
+        write(
+            &root,
+            "src/main/java/example/Callback.java",
+            "package example; interface Callback { int call(); }",
+        );
+        write(
+            &root,
+            "src/main/java/example/Factory.java",
+            "package example; class Factory {
+                  static Callback create() { return new Offset(0); }
+              }
+              class Offset implements Callback {
+                  private final int delta;
+                  Offset(int delta) { this.delta = delta; }
+                  public int call() { return new Unused().value + delta; }
+              }",
+        );
+        for (name, callback) in [
+            ("CallbackTest", "Factory.create()"),
+            ("OtherTest", "() -> 1"),
+        ] {
+            write(
+                &root,
+                &format!("src/test/java/example/{name}.java"),
+                format!(
+                    "package example; class {name} {{ @org.junit.jupiter.api.Test void test() {{
+                    Callback callback = {callback};
+                    org.junit.jupiter.api.Assertions.assertEquals(1, callback.call());
+                }} }}"
+                ),
+            );
+        }
+        commit(&root, "Independent callbacks");
+        write(
+            &root,
+            "src/main/java/example/Unused.java",
+            "package example; public class Unused { int value = 2; }",
+        );
+        for full in [true, false] {
+            let (result, _) = run(&root, tool, full);
+            assert_eq!(result.status.code(), Some(1));
+            let reports = success(&[
+                "fixtures",
+                "reports",
+                "--workspace",
+                root.to_str().unwrap(),
+                "--tool",
+                tool,
+            ]);
+            assert_eq!(reports["failed"], json!([".:unit:example.CallbackTest"]));
+            assert_eq!(
+                reports["executed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(".:unit:example.OtherTest")),
+                full
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Java 17+ and Maven"]
+fn older_surefire_merges_native_exclusions_with_selection() {
+    if !tools().any(|tool| tool == "maven") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    project(&root, "maven", false);
+    let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
+    write(&root, "pom.xml", pom.replacen(
+        "3.5.2</version><configuration>",
+        "3.0.0-M5</version><configuration><excludes><exclude>**/HiddenTest.java</exclude></excludes>", 1,
+    ));
+    let price = "src/test/java/example/PriceTest.java";
+    let source = fs::read_to_string(root.join(price)).unwrap();
+    write(
+        &root,
+        "src/test/java/example/HiddenTest.java",
+        source.replace("PriceTest", "HiddenTest"),
+    );
+    let mvn = std::env::var("IMPACT_MAVEN").unwrap_or_else(|_| "mvn".into());
+    success(&[
+        "refresh",
+        "--workspace",
+        root.to_str().unwrap(),
+        "--executable",
+        &mvn,
+    ]);
+    commit(&root, "Older Surefire with a native exclusion");
+    let (full, _) = run(&root, "maven", true);
+    checked(&full);
+    assert_eq!(
+        executed(&root, "maven"),
+        json!([
+            ".:integration:example.PriceIT",
+            ".:unit:example.PriceTest",
+            ".:unit:example.SmokeTest"
+        ])
+    );
+    write(
+        &root,
+        "src/main/java/example/Price.java",
+        "package example; public class Price { public static int value() { return 2; } }",
+    );
+    let (selected, _) = run(&root, "maven", false);
+    assert!(!selected.status.success());
+    assert_eq!(
+        executed(&root, "maven"),
+        json!([".:unit:example.PriceTest"])
+    );
+}
+
+#[test]
+#[ignore = "requires Java 17+, Maven and Gradle"]
 fn native_explicit_tasks_preserve_artifacts_and_report_aggregation_on_none() {
-    for tool in ["maven", "gradle"].into_iter().filter(|tool| {
-        std::env::var("IMPACT_TOOL")
-            .map_or(true, |requested| requested == "both" || requested == *tool)
-    }) {
+    for tool in tools() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         project(&root, tool, false);
@@ -175,10 +304,7 @@ fn native_explicit_tasks_preserve_artifacts_and_report_aggregation_on_none() {
 #[test]
 #[ignore = "requires Java 17+, Maven and Gradle"]
 fn native_static_must_run_is_additive_for_none_and_relevant_faults() {
-    for tool in ["maven", "gradle"].into_iter().filter(|tool| {
-        std::env::var("IMPACT_TOOL")
-            .map_or(true, |requested| requested == "both" || requested == *tool)
-    }) {
+    for tool in tools() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         project(&root, tool, true);

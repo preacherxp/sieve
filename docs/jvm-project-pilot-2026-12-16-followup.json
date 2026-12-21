@@ -1,0 +1,149 @@
+{
+  "sieve_release_sha256": "84fa3d9ea829b40a3962d3417e4152a33104201a57c9a1a5e1639595043e58bf",
+  "projects": {
+    "jhy/jsoup": {
+      "production_edit": {
+        "mode": "MODULES",
+        "reason": "Changed source/resource modules and their transitive dependents; src/main/java/org/jsoup/nodes/Element.java lost an occurrence of @Nullable",
+        "cases": 2648,
+        "classes": 76,
+        "skipped": 0,
+        "failures_reproduced": 3
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 39,
+        "classes": 1,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "stleary/JSON-java": {
+      "production_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 825,
+        "classes": 21,
+        "skipped": 6,
+        "failures_reproduced": 3
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 42,
+        "classes": 1,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "apache/commons-cli": {
+      "production_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 527,
+        "classes": 24,
+        "skipped": 61,
+        "failures_reproduced": 3
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 231,
+        "classes": 4,
+        "skipped": 61,
+        "failures_reproduced": 0
+      }
+    },
+    "JodaOrg/joda-time": {
+      "production_edit": {
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: org.joda.time.chrono.TestAll assembles nested JUnit 3 suites outside class-file filtering",
+        "cases": 4261,
+        "classes": 128,
+        "skipped": 0,
+        "failures_reproduced": 2
+      },
+      "test_edit": {
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: org.joda.time.TestAllPackages assembles nested JUnit 3 suites outside class-file filtering",
+        "cases": 4261,
+        "classes": 128,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "FasterXML/jackson-module-kotlin": {
+      "production_edit": {
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: src/main/resources/META-INF/services/com.fasterxml.jackson.databind.Module names com.fasterxml.jackson.module.kotlin.KotlinModule, which reaches the change",
+        "cases": 691,
+        "classes": 239,
+        "skipped": 3,
+        "failures_reproduced": 30
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 4,
+        "classes": 1,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "spring-petclinic/spring-petclinic-kotlin": {
+      "production_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 39,
+        "classes": 7,
+        "skipped": 0,
+        "failures_reproduced": 9
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 3,
+        "classes": 1,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "kotlin-orm/ktorm": {
+      "production_edit": {
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: buildSrc/src/main/kotlin/ktorm.tuples-codegen.gradle.kts names org.ktorm.dsl.Query, which reaches the change",
+        "cases": 59,
+        "classes": 4,
+        "skipped": 0,
+        "failures_reproduced": 14
+      },
+      "test_edit": {
+        "mode": "MODULES",
+        "reason": "Class-level selection unavailable: buildSrc/src/main/kotlin/ktorm.tuples-codegen.gradle.kts names org.ktorm.dsl.Query, which reaches the change",
+        "cases": 59,
+        "classes": 4,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    },
+    "square/kotlinpoet": {
+      "production_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 996,
+        "classes": 39,
+        "skipped": 67,
+        "failures_reproduced": 2
+      },
+      "test_edit": {
+        "mode": "SUBSET",
+        "reason": "Test classes whose bytecode reaches the changed classes",
+        "cases": 44,
+        "classes": 1,
+        "skipped": 0,
+        "failures_reproduced": 0
+      }
+    }
+  }
+}

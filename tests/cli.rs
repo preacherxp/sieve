@@ -124,22 +124,11 @@ fn every_mutation_is_safe_for_both_builds() {
         serde_json::from_slice(&fs::read(Path::new(ROOT).join("scenarios.json")).unwrap()).unwrap();
     for tool in ["maven", "gradle"] {
         for scenario in catalog["scenarios"].as_array().unwrap() {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = fixture(tool);
             let workspace = temp.path().join("project");
             let workspace = workspace.to_str().unwrap();
             let name = scenario["id"].as_str().unwrap();
-            success(&[
-                "fixtures", "prepare", "--tool", tool, "--dest", workspace, "--git",
-            ]);
-            assert!(
-                !cli(&["fixtures", "prepare", "--tool", tool, "--dest", workspace])
-                    .status
-                    .success()
-            );
             success(&["fixtures", "apply", name, "--workspace", workspace]);
-            assert!(!cli(&["fixtures", "apply", name, "--workspace", workspace])
-                .status
-                .success());
             let actual = select(workspace, "HEAD");
             let file = temp.path().join("actual.json");
             fs::write(&file, serde_json::to_vec(&actual).unwrap()).unwrap();
@@ -160,6 +149,31 @@ fn every_mutation_is_safe_for_both_builds() {
                 _ => {}
             }
         }
+    }
+}
+
+#[test]
+fn fixtures_refuse_to_overwrite_a_mutated_workspace() {
+    let temp = fixture("maven");
+    let root = temp.path().join("project");
+    let workspace = root.to_str().unwrap();
+    success(&[
+        "fixtures",
+        "apply",
+        "tax-transitive",
+        "--workspace",
+        workspace,
+    ]);
+    let change = git(workspace, &["diff"]);
+    assert!(!change.is_empty());
+    for args in [
+        &[
+            "fixtures", "prepare", "--tool", "maven", "--dest", workspace,
+        ][..],
+        &["fixtures", "apply", "calculator", "--workspace", workspace],
+    ] {
+        assert!(!cli(args).status.success());
+        assert_eq!(git(workspace, &["diff"]), change);
     }
 }
 

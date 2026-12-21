@@ -24,6 +24,6 @@ IMPACT_TOOL=maven cargo test --locked --test native native_sample_mutations -- -
 
 The independent oracle checks native full builds and both selection modes for a
 provider bug, changed greeting resource, deleted service registration, changed
-test assertion, unrelated status bug, build-file edit, and docs-only edit. It
-requires exact classes, invocation counts, failures, errors, and nonzero failure
-status. `IMPACT_MAVEN` overrides `mvn`. The existing CI native checks include it.
+test assertion, and unrelated status bug. It requires exact classes, invocation
+counts, failures, errors, and nonzero failure status. A docs-only follow-up checks
+report cleanup. `IMPACT_MAVEN` overrides `mvn`. The existing CI native checks include it.
