@@ -542,16 +542,16 @@
         <p class="fine">One machine per measurement, and the benchmark service was written by the same author as the tool. <a href="https://github.com/preacherxp/sieve/blob/master/docs/performance.md">Full data, machines and caveats</a>.</p>
 
         <div class="new" id="new">
-          <h2>New in 0.4.0</h2>
+          <h2>New in 0.5.0</h2>
           <ul>
-            <li class="card"><strong>init edits no POM.</strong><p>The embedded Maven extension skips the tests of the upstream modules <code>-am</code> builds. <code>impact.json</code> is the only file to commit.</p></li>
-            <li class="card"><strong>Docs commits start no build.</strong><p>A docs or CI only change used to start Maven or Gradle just to clean, 1 to 3 s each. Now nothing starts.</p></li>
-            <li class="card"><strong>Comment edits select nothing.</strong><p>Javadoc, comment and formatting changes change no class. On commons-text they had selected 39 and 64 of its 103 test classes.</p></li>
-            <li class="card"><strong>Gradle keeps its cache and daemon.</strong><p>An identical selection restores <code>:test</code> from the build cache, and the project's daemon setting decides. 22 fixture scenarios: 88 s down to 22 s.</p></li>
-            <li class="card"><strong>Class files parse on every core.</strong><p>47,000 classes from real jars load in 1.3 s instead of 6.3 s.</p></li>
-            <li class="card"><strong>Jest and Vitest.</strong><p><code>sieve init</code> finds the source roots and maps each script to the test files that import it. Config, lockfile and setup file edits still run every test.</p></li>
+            <li class="card"><strong>Real regressions, every week.</strong><p>A workflow undoes 32 real bug fixes in 12 open-source projects. The selected run must fail the same test cases as the full run. All 32 are caught.</p></li>
+            <li class="card"><strong>Tests may share a name.</strong><p>Duplicate names from dynamic and parameterized tests no longer break <code>--observe</code>, local mode or <code>replay</code>.</p></li>
+            <li class="card"><strong>Object addresses are ignored.</strong><p><code>replay</code> no longer counts <code>Money@1b2c3d</code> as a new test in every run.</p></li>
+            <li class="card"><strong>Lost annotations widen less.</strong><p>Removing <code>@Override</code> or a Jackson property annotation keeps class-level selection. One a framework could scan for still runs the module.</p></li>
+            <li class="card"><strong>Documentation is not wiring.</strong><p>Site pages, linter configuration and native-image metadata that mention a class no longer select the whole module.</p></li>
+            <li class="card"><strong>Spock next to Java.</strong><p>Compiled Groovy tests are followed through their bytecode. A production change in jfairy runs 671 of its 2,101 test cases.</p></li>
           </ul>
-          <p class="fine">The <a href="https://github.com/preacherxp/sieve#new-in-040">README</a> lists the rest, including more accurate replays and two opt-in experiments.</p>
+          <p class="fine">The <a href="https://github.com/preacherxp/sieve#new-in-050">README</a> also lists the projects where class level skips little.</p>
         </div>
       </section>
 

@@ -20,6 +20,10 @@ pub(crate) struct Reports {
     pub(crate) failed_cases: BTreeSet<FailedCase>,
     #[serde(skip)]
     pub(crate) flaky_cases: BTreeSet<String>,
+    /// Names reported both passed and failed: a retry when the build succeeded, otherwise
+    /// separate tests sharing a name.
+    #[serde(skip)]
+    pub(crate) mixed_cases: BTreeSet<String>,
     pub(crate) errors: BTreeSet<String>,
     pub(crate) skipped: BTreeSet<String>,
     pub(crate) cases: usize,
@@ -29,8 +33,41 @@ pub(crate) struct Reports {
     pub(crate) completed: BTreeSet<String>,
     #[serde(skip)]
     incomplete: BTreeSet<String>,
+    /// How often each test name passed, failed and ended in an error.
     #[serde(skip)]
-    seen: BTreeSet<(String, String)>,
+    seen: BTreeMap<(String, String), [usize; 3]>,
+}
+
+/// A test name without what differs between two runs of the same test: the identity hash of
+/// `Object.toString()` (`Money@1b2c3d`) and the generated name of a lambda class.
+fn stable_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('@') {
+        let (before, after) = (&rest[..at], &rest[at + 1..]);
+        let hash = after
+            .find(|c: char| !matches!(c, '0'..='9' | 'a'..='f'))
+            .unwrap_or(after.len());
+        let ends = !after[hash..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        let object =
+            before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | ';'));
+        if object && ends && (1..=8).contains(&hash) {
+            // `Rule$$Lambda$14/0x000001f0` or `Rule$$Lambda/0x000001f0`, by JDK version.
+            let lambda = before.rfind("$$Lambda").filter(|&l| {
+                before[l + 2..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '/'))
+            });
+            out.push_str(lambda.map_or(before, |l| &before[..l + "$$Lambda".len()]));
+            out.push_str("@*");
+            rest = &after[hash..];
+        } else {
+            out.push_str(before);
+            out.push('@');
+            rest = after;
+        }
+    }
+    out + rest
 }
 
 fn parse_report(path: &Path, prefix: &str, reports: &mut Reports) -> Result<()> {
@@ -86,17 +123,21 @@ fn parse_report(path: &Path, prefix: &str, reports: &mut Reports) -> Result<()> 
                     .decode_and_unescape_value(reader.decoder())?
                     .into_owned();
                 let id = format!("{prefix}:{class}");
-                let name = tag
-                    .try_get_attribute(b"name")?
-                    .ok_or("Testcase missing name")?
-                    .decode_and_unescape_value(reader.decoder())?
-                    .into_owned();
-                if class.is_empty()
-                    || name.is_empty()
-                    || !reports.seen.insert((id.clone(), name.clone()))
-                {
-                    return Err("Empty or duplicate test identity in XML reports".into());
+                let name = stable_name(
+                    &tag.try_get_attribute(b"name")?
+                        .ok_or("Testcase missing name")?
+                        .decode_and_unescape_value(reader.decoder())?,
+                );
+                if class.is_empty() {
+                    return Err("Empty test class in XML reports".into());
                 }
+                // Parameterized and dynamic tests may share a name or have none. Such a class
+                // cannot back a receipt, which identifies each test by its name.
+                let key = (id.clone(), name.clone());
+                if name.is_empty() || reports.seen.contains_key(&key) {
+                    reports.incomplete.insert(id.clone());
+                }
+                reports.seen.entry(key).or_default();
                 case = Some((id, name));
                 (failed, skipped, error) = (false, false, false);
             }
@@ -128,12 +169,24 @@ fn parse_report(path: &Path, prefix: &str, reports: &mut Reports) -> Result<()> 
                 } else {
                     reports.cases += 1;
                     reports.executed.insert(id.clone());
+                    let runs = reports.seen.entry((id.clone(), name.clone())).or_default();
+                    runs[usize::from(failed) + usize::from(error)] += 1;
+                    let [passed, failures, errors] = *runs;
+                    if passed > 0 && failures + errors > 0 {
+                        reports.mixed_cases.insert(format!("{id}#{name}"));
+                    }
                     if failed {
-                        reports.failed_cases.insert((
-                            id.clone(),
-                            name,
-                            if error { "error" } else { "failure" },
-                        ));
+                        // Count failures sharing a name: losing one of them is a miss.
+                        let (outcome, count) = if error {
+                            ("error", errors)
+                        } else {
+                            ("failure", failures)
+                        };
+                        let name = match count {
+                            1 => name,
+                            _ => format!("{name} [failure {count} of this name]"),
+                        };
+                        reports.failed_cases.insert((id.clone(), name, outcome));
                         reports.failed.insert(id);
                     }
                 }
@@ -328,6 +381,58 @@ fn report_files(workspace: &Path, tool: &str) -> Result<Vec<(String, PathBuf)>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_differ_only_by_what_the_test_is() {
+        for (name, stable) in [
+            ("[1] Money@1b2c3d, 5", "[1] Money@*, 5"),
+            ("a.B$C@0", "a.B$C@*"),
+            ("[I@7f, [La.B;@12ab34cd]", "[I@*, [La.B;@*]"),
+            ("r = a.R$$Lambda$14/0x00007f01@1a", "r = a.R$$Lambda@*"),
+            (
+                "a.R$$Lambda/0x01f0@1a, a.R$$Lambda/0x02@2b",
+                "a.R$$Lambda@*, a.R$$Lambda@*",
+            ),
+            // Not an identity hash: a longer word, too many digits, or no object before it.
+            (
+                "@Test a@face_x é b@123456789 @ab @",
+                "@Test a@face_x é b@123456789 @ab @",
+            ),
+        ] {
+            assert_eq!(stable_name(name), stable);
+        }
+    }
+
+    #[test]
+    fn tests_sharing_a_name_are_counted_and_leave_no_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("target/surefire-reports");
+        fs::create_dir_all(&directory)?;
+        let read = |cases: &[(&str, &str)]| -> Result<Reports> {
+            let cases_xml: String = cases
+                .iter()
+                .map(|(name, body)| {
+                    format!("<testcase classname=\"T\" name=\"{name}\">{body}</testcase>")
+                })
+                .collect();
+            let failures = cases.iter().filter(|(_, body)| !body.is_empty()).count();
+            fs::write(
+                directory.join("TEST-T.xml"),
+                format!("<testsuite tests=\"{}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">{cases_xml}</testsuite>", cases.len()),
+            )?;
+            read_reports(temp.path(), "maven")
+        };
+        let green = read(&[("one", ""), ("one", ""), ("", "")])?;
+        assert_eq!((green.cases, green.failed.len()), (3, 0));
+        assert!(green.completed.is_empty() && green.mixed_cases.is_empty());
+        assert!(!read(&[("one", ""), ("two", "")])?.completed.is_empty());
+        let both = read(&[("A@1f", "<failure/>"), ("A@2e", "<failure/>")])?;
+        let one = read(&[("A@3d", "<failure/>"), ("A@4c", "")])?;
+        assert_eq!(both.failed_cases.difference(&one.failed_cases).count(), 1);
+        assert!(both.mixed_cases.is_empty());
+        assert_eq!(one.mixed_cases.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn clearing_reports_covers_nested_builds_without_removing_other_outputs() -> Result<()> {

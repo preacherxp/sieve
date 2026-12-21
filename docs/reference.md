@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/preacherxp/sieve/master/install.sh 
 ```
 
 It installs to `~/.local/bin` (override with `SIEVE_INSTALL_DIR`) and verifies the
-release checksum. Set `SIEVE_VERSION=v0.4.0` to pin a release; `sieve --version` prints
+release checksum. Set `SIEVE_VERSION=v0.5.0` to pin a release; `sieve --version` prints
 the installed one. Releases are built by `.github/workflows/release.yml` when a `v*` tag
 matching the version in `Cargo.toml` is pushed.
 
@@ -316,7 +316,8 @@ proposals are scoped by module so an unrelated module's fallback cannot hide a m
 Test/build failures propagate, even when native test failures were configured to be ignored.
 
 A passing run reports **no failure-retention evidence** and a null retention ratio.
-A build failure without test XML is inconclusive. Observation cannot reveal failures
+A build failure without test XML, or a passing build that reports no executed test, is
+inconclusive. Tests may share a name, as dynamic and parameterized tests do. Observation cannot reveal failures
 caused only by subset ordering or shared state, and it does not measure selected-run
 wall time. Continue paired replay/full checks for those questions. A pinned independent
 upstream regression is available in `fixtures/upstream`.
@@ -418,12 +419,17 @@ selector reads the class files of every module it considers:
   of project types are followed through their supertypes. Classes named in Spring's
   `META-INF/spring.factories` and `META-INF/spring/*.imports` join every context and slice
   instead. For the current Maven module, the extension checks effective main
-  and test resource roots before excluding documentation from this scan:
+  and test resource roots before excluding documentation and linter configuration from
+  this scan: Markdown, APT, AsciiDoc, HTML and text pages under `src/site`,
   `src/site/xdoc/**/*.xml` and `src/changes/changes.xml` with a `document` root,
-  `src/main/javadoc/overview.html` and `package.html` under `src/main/java`.
+  `src/main/javadoc/overview.html`, `package.html` under `src/main/java`, and entries of
+  `src/conf` whose names start with `checkstyle`, `findbugs`, `pmd` or `spotbugs`.
   Overlapping resource roots that may copy these files, extra classpath entries
   or unavailable build information retain the scan. Editing those files still
   selects their module.
+- `META-INF/native-image` metadata and Gradle scripts in `buildSrc` serve only the build,
+  so class names in them do not count. A Groovy source with compiled classes is followed
+  through its bytecode instead of its text; a Groovy script without any still counts.
 - Test classes reaching a change emit `SUBSET` with their binary names in `tests`, and
   `reasons` shows how each reaches it, such as
   `a.ServiceTest → a.Service → a.Api, implemented by a.Impl (changed)`. None reaching it
@@ -445,7 +451,12 @@ Selection falls back to `MODULES` for a changed non-Java/Kotlin file under `src/
 with no compiled class, a class named in a resource that reaches the change, or unreadable
 class files. If a source loses an annotation, or the comparison cannot parse a previously
 annotated source, Sieve keeps the selected modules' tests. For example, removing a Spring
-listener can erase the only evidence that context tests used it. This check compares
+listener can erase the only evidence that context tests used it. Annotations that never
+make a framework discover a class are exempt: `@Override`, `@Deprecated`,
+`@SuppressWarnings`, `@SafeVarargs`, `@FunctionalInterface`, Kotlin's `@Suppress`,
+JetBrains, JSpecify, `javax` and `jakarta` nullability, JUnit's own, and
+`com.fasterxml.jackson.annotation`. Library annotations need an explicit import; behind a
+wildcard import or an alias they still count. This check compares
 annotation names and counts per file. The reason distinguishes a decreased count
 from an inconclusive scan. Moving an annotation within a file or changing
 what its import resolves to can still escape it. Build inputs still select `ALL`.
@@ -891,6 +902,11 @@ the job summary. Scenario and Testcontainers jobs upload their own results. CI u
 Git history, read-only repository permissions, no persisted checkout credentials,
 and no secrets for pull requests.
 
+The weekly/manual `upstream-projects.yml` workflow undoes 32 real bug fixes in 12 pinned
+open-source projects and requires the selected run to fail the same test cases as the
+full run ([results](test-coverage.md#upstream-projects-2026-12-22)). Its jobs run
+third-party builds with a read-only token, no secrets and no caches.
+
 The weekly/manual `fixtures.yml` workflow also validates installation and runs every
 mutation under the full suite and the selector, including known failure detection. If merges must require all test
 stages, make the Rust check and Java/Kotlin jobs required in branch protection.
@@ -1135,7 +1151,9 @@ arguments. The report lists selection modes, test cases, seconds, and **missed
 failures**: tests failing in the full run whose failures the selected run did not reproduce.
 For JVM runs, `failed` lists classes; `failed_cases` (when nonempty) lists
 `[module:suite:class, native case name, failure or error]` triples. A different
-failure in the same class does not count as a match. `missed` lists a wholly
+failure in the same class does not count as a match. Object addresses in names, such as
+`Money@1b2c3d`, become `Money@*`, and further failures of the same name are numbered, so
+losing one of them counts. `missed` lists a wholly
 missed class once and identifies individual missing cases within classes that
 still failed. Planted runs include `full_failed_cases` and `selected_failed_cases`.
 The command exits with 1 for missed failures or build/report problems that prevent

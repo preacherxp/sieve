@@ -31,7 +31,7 @@ From source:
 cargo install --git https://github.com/preacherxp/sieve --locked
 ```
 
-The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.4.0` to pin a release. See [what is new in 0.4.0](#new-in-040).
+The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.5.0` to pin a release. See [what is new in 0.5.0](#new-in-050).
 
 To update, run the same command again. To uninstall, delete `~/.local/bin/sieve` (or run `cargo uninstall sieve`) and `impact.json`. If `init` added `skipTests` properties to your POMs (v0.3.0 always did on Maven; later versions only for builds that load their own `maven.ext.class.path`), remove those too.
 
@@ -116,21 +116,17 @@ Class-level selection picks test classes inside the build that runs them, betwee
 
 Full data, machines, and caveats: [docs/performance.md](docs/performance.md).
 
-## New in 0.4.0
+## New in 0.5.0
 
-- **`init` edits no POM.** The embedded Maven extension skips the tests of the upstream modules `-am` builds, so `impact.json` is the only file to commit.
-- **No build for `NONE`.** A docs or CI only change no longer starts Maven or Gradle just to clean, which cost 1 to 3 s per commit.
-- **Comment edits select nothing.** Javadoc, comment and formatting changes change no class; on commons-text they had selected 39 and 64 of its 103 test classes.
-- **Gradle keeps its cache and daemon.** An identical class selection restores `:test` from the build cache, and the project's `org.gradle.daemon` setting decides whether a daemon runs.
-- **Faster class-level analysis.** Class files are parsed on every core: 47,000 classes from real jars in 1.3 s instead of 6.3 s.
-- **Fewer context-test reruns.** A helper that only calls a framework API is no longer treated as a DI component.
-- **Planted bugs in every replay.** `replay --run --plant` now works for module and class-level selection, not just local-mode walks.
-- **Replay you can trust.** Replay makes the same decision as `run`, compares failing cases instead of classes, and rejects empty references and tests that pass only on retry.
-- **Less build overhead.** A POM edit reads the current Maven model once, and Gradle starts no test JVM for a suite whose classes are all excluded.
-- **Safer class level.** A source that loses an annotation keeps its module's tests, a moved Kotlin line break counts as a change, and JUnit 3 suites that add child suites run whole.
-- **Opt-in experiments.** [`--with test-methods`](docs/reference.md#individual-test-methods) skips individual Jupiter methods in local mode; [`explicit_construction`](docs/reference.md#class-level-selection) narrows class-level selection. Both are off by default; measure them on your suite first.
-- **Jest and Vitest.** See [JavaScript and TypeScript](#javascript-and-typescript).
-- **Local-mode safety.** Tests that scan classes (ArchUnit, ClassGraph, Spring's scanner) always run, and jars that change without a build edit, such as a republished SNAPSHOT, rerun the tests that used them.
+- **Checked against real regressions, every week.** A workflow undoes 32 real bug fixes in 12 open-source projects, among them commons-lang, vavr, agrona and jinjava, and requires the selected run to fail the same test cases as the full run. 0.5.0 [catches all 32](docs/test-coverage.md#upstream-projects-2026-12-22).
+- **Tests may share a name.** Green builds with duplicate test names, common with dynamic and parameterized tests, made `--observe` exit with 1 and local mode and `replay` report an error. Four of the 12 projects have them.
+- **No false misses from object addresses.** `replay` treated `[1] Money@1b2c3d` as a different test in every run.
+- **Fewer full modules for lost annotations.** Removing `@Override`, `@Nullable`, a JUnit annotation or a Jackson property annotation no longer widens a class-level selection. Annotations a framework could discover a class by, and unknown ones, still do.
+- **Documentation is not wiring.** Maven site pages, PMD, Checkstyle and SpotBugs configuration, GraalVM `native-image` metadata and `buildSrc` scripts that mention a class no longer select the whole module.
+- **Spock next to Java.** Compiled Groovy tests are followed through their bytecode instead of their text. A production change in jfairy runs 671 of its 2,101 test cases instead of all of them.
+- **Honest observation.** A passing build that reports no executed test is now inconclusive, not free of failures.
+
+Class level still needs suites whose tests reach different code: seven of the 12 projects skip under 7% of their cases, and commons-lang and mybatis/spring skip none. [0.4.0 notes](https://github.com/preacherxp/sieve/blob/v0.4.0/README.md#new-in-040).
 
 ## CI
 

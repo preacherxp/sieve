@@ -119,6 +119,8 @@ fn compare(
         "inconclusive: native test reports could not be read"
     } else if reports.failed.is_empty() && !success {
         "inconclusive: build failed without a reported test failure"
+    } else if reports.executed.is_empty() {
+        "inconclusive: the build reported no executed tests"
     } else if reports.failed.is_empty() {
         "no failure-retention evidence: no failing tests were observed"
     } else {
@@ -174,6 +176,15 @@ mod tests {
             proposal("ALL", &["a"], &[]),
             BTreeMap::new(),
             Ok(Default::default()),
+            true,
+        );
+        assert!(observed.evidence.starts_with("inconclusive"));
+        let mut reports = reports::Reports::default();
+        reports.executed.insert("a:unit:example.Test".into());
+        let observed = compare(
+            proposal("ALL", &["a"], &[]),
+            BTreeMap::new(),
+            Ok(reports),
             true,
         );
         assert_eq!(observed.failure_retention, None);

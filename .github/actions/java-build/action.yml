@@ -33,8 +33,12 @@ runs:
       env:
         MAVEN_VERSION: ${{ inputs.tool-version || '3.9.9' }}
       run: |
-        url="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz"
-        # Maven Central rate-limits shared runners (HTTP 429), which curl retries.
+        # Google's mirror of Maven Central avoids the HTTP 429 answers shared runners get.
+        # The mirror keeps the id `central`, so restored caches stay valid.
+        mirror=https://maven-central.storage-download.googleapis.com/maven2
+        mkdir -p ~/.m2
+        echo "<settings><mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf><url>$mirror/</url></mirror></mirrors></settings>" > ~/.m2/settings.xml
+        url="$mirror/org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz"
         curl --retry 5 --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/maven.tar.gz"
         curl --retry 5 --fail --location --silent --show-error "$url.sha512" -o "$RUNNER_TEMP/maven.sha512"
         printf '%s  %s\n' "$(cat "$RUNNER_TEMP/maven.sha512")" "$RUNNER_TEMP/maven.tar.gz" | sha512sum --check

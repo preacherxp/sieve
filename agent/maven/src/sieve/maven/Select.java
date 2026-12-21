@@ -115,15 +115,17 @@ public final class Select implements MojoExecutionListener {
         }
     }
 
-    /** Only omit Maven site documents when the effective build keeps them off the classpath. */
+    /** Only omit Maven site documents and linter configuration when the effective build keeps them off the classpath. */
     private static boolean siteOutsideResources(File dir, Object project, Object mojo) {
         try {
             List<Path> docs = new ArrayList<>();
-            for (String name : Arrays.asList("src/site", "src/changes", "src/main/javadoc", "src/main/java")) {
+            for (String name : Arrays.asList(
+                    "src/site", "src/changes", "src/conf", "src/main/javadoc", "src/main/java")) {
                 File root = new File(dir, name);
                 if (root.exists()) docs.add(root.getCanonicalFile().toPath());
             }
             if (docs.isEmpty()) return false;
+            Path conf = new File(dir, "src/conf").getCanonicalFile().toPath();
             Object[] extra = (Object[]) invoke(mojo, "getAdditionalClasspathElements");
             if (extra != null && extra.length > 0) return false;
             for (String method : Arrays.asList("getResources", "getTestResources")) {
@@ -141,7 +143,8 @@ public final class Select implements MojoExecutionListener {
                             String pattern = include.toString();
                             if (path.startsWith(base) && !path.equals(base)
                                     && pattern.matches("[A-Za-z0-9_-]+(\\.[A-Za-z0-9]+)*")) continue;
-                            if (!"**/*.properties".equals(pattern)) return false;
+                            // Linter configuration in src/conf may itself be a properties file.
+                            if (!"**/*.properties".equals(pattern) || path.equals(conf)) return false;
                         }
                     }
                 }

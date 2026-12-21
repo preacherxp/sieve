@@ -1,0 +1,331 @@
+[
+ {
+  "repo": "apache/casbin-jcasbin",
+  "sha": "28d3ce7f1f3c956acafbbd57307adab5c3991c60",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "28d3ce7f1f3c956acafbbd57307adab5c3991c60",
+    "msg": "fix: reset the domain per rule and keep every parent in getSubjectHierarchyMap",
+    "main": [
+     "src/main/java/org/casbin/jcasbin/model/Model.java"
+    ]
+   },
+   {
+    "sha": "f4970df5bf0b782d733b60ea79a19f5f562fef92",
+    "msg": "fix: skip duplicate rules when loading policy lines",
+    "main": [
+     "src/main/java/org/casbin/jcasbin/persist/Helper.java"
+    ]
+   },
+   {
+    "sha": "158e182700d25af4f1fb106ae711f94852806968",
+    "msg": "fix: skip the UTF-8 byte order mark when loading policy files",
+    "main": [
+     "src/main/java/org/casbin/jcasbin/persist/file_adapter/FileAdapter.java",
+     "src/main/java/org/casbin/jcasbin/persist/file_adapter/FilteredAdapter.java"
+    ]
+   }
+  ],
+  "java": 17
+ },
+ {
+  "repo": "cbeust/jcommander",
+  "sha": "2fec87524c76825f33f3bfcdf74ba367f810f032",
+  "tool": "gradle",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "c4fb1e9e0d0c8a7d0b70982230090837c20ca031",
+    "msg": "Fix enum conversion with Turkish default locale",
+    "main": [
+     "src/main/java/com/beust/jcommander/converters/EnumConverter.java"
+    ]
+   },
+   {
+    "sha": "10e3ed91d4b1b3100a9aa43182e3ac83ca4abfa3",
+    "msg": "fix: apply converter instance factories to main parameters",
+    "main": [
+     "src/main/java/com/beust/jcommander/JCommander.java"
+    ]
+   },
+   {
+    "sha": "35e8bd6155151b368321b388e6d21cd83bae1b49",
+    "msg": "Fix an NPE (#579)",
+    "main": [
+     "src/main/java/com/beust/jcommander/JCommander.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "SkillPanel/jfairy",
+  "sha": "c65d7fe6d4ecf183b271ce5ac9f2485bd6f25cb9",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "b2dfa5cfede084dc9c8b482c13afcaed9f27492e",
+    "msg": "fix: make IBAN generation respect the random seed (#181)",
+    "main": [
+     "src/main/java/com/devskiller/jfairy/producer/payment/DefaultIBANProvider.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "navikt/mock-oauth2-server",
+  "sha": "dfe59b2b1875fafbc7ea48fd86b4b54c000f3488",
+  "tool": "gradle",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "2adf7daec0db6cb0e7f087dafe15ce0ad3c123ea",
+    "msg": "fix: read end session parameters from the form body of a POST request (#1218)",
+    "main": [
+     "src/main/kotlin/no/nav/security/mock/oauth2/http/OAuth2HttpRequestHandler.kt"
+    ]
+   },
+   {
+    "sha": "338d1f8e4adfe9621fb3d9b3579fcc1a021658d3",
+    "msg": "fix: add scopes_supported and claims_supported to the discovery documents (#1217)",
+    "main": [
+     "src/main/kotlin/no/nav/security/mock/oauth2/http/OAuth2HttpResponse.kt"
+    ]
+   },
+   {
+    "sha": "29ca8cc6e2a8637eefec73aba4005c47323b0eea",
+    "msg": "fix: use NettyWrapper in the standalone server when httpServer is unset (#1189)",
+    "main": [
+     "src/main/kotlin/no/nav/security/mock/oauth2/StandaloneMockOAuth2Server.kt"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "aeron-io/agrona",
+  "sha": "3b4a46d69e3a21719505ccb5820ccc760e29a468",
+  "tool": "gradle",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "49144d831fb8d64d8b5214230aa11726a475e22d",
+    "msg": "[Java] Throw ClassNotFoundException from CompilerUtil.compileInMemory when the named class",
+    "main": [
+     "agrona/src/main/java/org/agrona/generation/ClassFileManager.java"
+    ]
+   },
+   {
+    "sha": "f4345df3d4363831178b6dc1eb4c08531a2cc2be",
+    "msg": "[Java] Throw NullPointerException from Object2ObjectHashMap's entry setValue when the valu",
+    "main": [
+     "agrona/src/main/java/org/agrona/collections/Object2ObjectHashMap.java"
+    ]
+   },
+   {
+    "sha": "1c720554b63b57a1171ad50e4a0181d08df5ca2c",
+    "msg": "[Java] Let IntHashSet's iterator remove the last value after next() has thrown NoSuchEleme",
+    "main": [
+     "agrona/src/main/java/org/agrona/collections/IntHashSet.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "PebbleTemplates/pebble",
+  "sha": "50443927a084f9d3c1d603161eb90792fbcf46c4",
+  "tool": "maven",
+  "task": "verify",
+  "fixes": [
+   {
+    "sha": "5a311ab1aadcd1ceed61d6df857b27000445b58d",
+    "msg": "fix: keep strings that fit the abbreviate width unchanged (#876)",
+    "main": [
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/AbbreviateFilter.java"
+    ]
+   },
+   {
+    "sha": "ee50e6757c992dcbaa2b1ace9e64690099241466",
+    "msg": "fix: don't change the input list in the sort, rsort and reverse filters (#874)",
+    "main": [
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/ReverseFilter.java",
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/RsortFilter.java",
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/SortFilter.java"
+    ]
+   },
+   {
+    "sha": "2892be12ed8f499d6e05675010dbcd1ca171c921",
+    "msg": "fix: first and last filters on empty string (#868)",
+    "main": [
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/FirstFilter.java",
+     "pebble/src/main/java/io/pebbletemplates/pebble/extension/core/LastFilter.java"
+    ]
+   }
+  ],
+  "enable_reports": true
+ },
+ {
+  "repo": "mybatis/spring",
+  "sha": "5c1a8809d846c28c7b4e71538d09351bc6efb478",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "82564eb73afca311e4cfad1d170dabe0b187dc73",
+    "msg": "fix: exclude annotation types from mapper candidate components",
+    "main": [
+     "src/main/java/org/mybatis/spring/mapper/ClassPathMapperScanner.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "networknt/json-schema-validator",
+  "sha": "2d6f7557abf9d1c2bcf7b9953c33f3a5be00ded4",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "2d6f7557abf9d1c2bcf7b9953c33f3a5be00ded4",
+    "msg": "Fix JSONPath conversion hangs, escaping and selector validation (#1408)",
+    "main": [
+     "src/main/java/com/networknt/schema/SchemaLocation.java",
+     "src/main/java/com/networknt/schema/path/PathType.java"
+    ]
+   },
+   {
+    "sha": "498143f745ef5c82e8441b1ae2355248ccaf1d71",
+    "msg": "Fix null enum members in validation error messages (#1374)",
+    "main": [
+     "src/main/java/com/networknt/schema/keyword/EnumValidator.java"
+    ]
+   },
+   {
+    "sha": "1f7d80e5ca9df07d2ed63a77d8f159d64edf5639",
+    "msg": "Fix RFC 3339 date-time syntax and offset handling (#1355)",
+    "main": [
+     "src/main/java/com/networknt/schema/format/DateTimeFormat.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "vavr-io/vavr",
+  "sha": "96fbf7e80b59d5f95f47e2e60e342b9ed29e354c",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "e57be79979c946de8bb66eace3b0d6e416ee36b8",
+    "msg": "Fix ConcatIterator dropping subsequent iterables (#3387)",
+    "main": [
+     "vavr/src/main/java/io/vavr/collection/Iterator.java"
+    ]
+   },
+   {
+    "sha": "607177756008736c272fc42bd371c0761eb3ab07",
+    "msg": "Fix takeRight and dropRight overflow at Integer.MIN_VALUE (#3354)",
+    "main": [
+     "vavr/src/main/java/io/vavr/collection/Vector.java"
+    ]
+   },
+   {
+    "sha": "5184227188875a6a9f8f2504586cca693d713d1e",
+    "msg": "Fix List.remove throwing NullPointerException when the list contains null (#3360)",
+    "main": [
+     "vavr/src/main/java/io/vavr/collection/List.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "HubSpot/jinjava",
+  "sha": "74c044e25535d7f4b119d2bc4d3ba07a13011edd",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "e34cfa3a0f30ff51fac1478d01f693038da6d311",
+    "msg": "feat(eager): add FATAL error when a node is deferred due to an exception",
+    "main": [
+     "src/main/java/com/hubspot/jinjava/tree/ExpressionNode.java",
+     "src/main/java/com/hubspot/jinjava/tree/TagNode.java"
+    ]
+   },
+   {
+    "sha": "5fbe59c4901c31b67c1f3bdcf87b74eee3579825",
+    "msg": "fix(loader): confine template resource loaders to their root (GHSA-fxwq-p235-p87r)",
+    "main": [
+     "src/main/java/com/hubspot/jinjava/loader/ClasspathResourceLocator.java",
+     "src/main/java/com/hubspot/jinjava/loader/FileLocator.java"
+    ]
+   },
+   {
+    "sha": "ab9cd1e317f99852c730079954e97233d3cc868f",
+    "msg": "fix(EscapeJsFilter): escape single quotes and script-boundary characters",
+    "main": [
+     "src/main/java/com/hubspot/jinjava/lib/filter/EscapeJsFilter.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "datafaker-net/datafaker",
+  "sha": "0225d670776f40e3aa5b66ec5da763456054d89a",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "8cd9426fbaa38de7f91b6cbf20434e6b17b0b24c",
+    "msg": "Fix integer overflow in Number.randomNumber(int)",
+    "main": [
+     "src/main/java/net/datafaker/providers/base/Number.java"
+    ]
+   },
+   {
+    "sha": "3c8808464060ed8fcf154e069ba023bf2286970b",
+    "msg": "Fix check digits of Norwegian id numbers",
+    "main": [
+     "src/main/java/net/datafaker/idnumbers/NorwegianIdNumber.java"
+    ]
+   },
+   {
+    "sha": "8fae4c82b0709eaa54b3cec2cac9f35ceafbe1f4",
+    "msg": "Fix batch transformation of Java records (#1953)",
+    "main": [
+     "src/main/java/net/datafaker/transformations/JavaObjectTransformer.java"
+    ]
+   }
+  ]
+ },
+ {
+  "repo": "apache/commons-lang",
+  "sha": "9beda907bf8c9ebfc3e234e956efc5f03be256db",
+  "tool": "maven",
+  "task": "test",
+  "fixes": [
+   {
+    "sha": "525d58b46544172b0d88547884905db094c2917e",
+    "msg": "Fix invalid JSON for non-finite floating-point values in JSON_STYLE",
+    "main": [
+     "src/main/java/org/apache/commons/lang3/builder/ToStringStyle.java"
+    ]
+   },
+   {
+    "sha": "8c9dbc78fb8f436a17eb2565b7bf3da672801896",
+    "msg": "Fix inconsistent hashing of cyclic arrays in HashCodeBuilder",
+    "main": [
+     "src/main/java/org/apache/commons/lang3/builder/HashCodeBuilder.java"
+    ]
+   },
+   {
+    "sha": "4e9edf5b86affdf074d3f1e4f775fa88963cd60e",
+    "msg": "Fix invalid JSON for cyclic references in ToStringStyle.JSON_STYLE",
+    "main": [
+     "src/main/java/org/apache/commons/lang3/builder/ToStringStyle.java"
+    ]
+   }
+  ]
+ }
+]

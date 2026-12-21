@@ -356,6 +356,39 @@ reading selector output to derive expectations. Builds retain failure propagatio
 Gradle uses `--continue` to finish independent tasks. After each mode's last failed
 build a docs-only run must clear the reports without rebuilding.
 
+### Upstream projects (2026-12-22)
+
+`.github/workflows/upstream-projects.yml` builds 12 open-source projects at [pinned
+revisions](../fixtures/upstream/projects.json) every week. For each it undoes real bug
+fixes in production code only, runs the full suite and the class-level selection, and
+fails unless both report the same failing cases. With 0.5.0 on GitHub
+Actions, all **32 undone fixes were caught**, as with 0.4.0.
+
+| Project | Adds | Selected / full cases |
+| --- | --- | ---: |
+| aeron-io/agrona | multi-module Gradle | 10,768 / 63,054 |
+| apache/casbin-jcasbin | TestNG on Maven | 1,866 / 2,304 |
+| PebbleTemplates/pebble | multi-module Maven, Spring | 3,390 / 3,597 |
+| cbeust/jcommander | TestNG on Gradle | 1,074 / 1,113 |
+| navikt/mock-oauth2-server | Kotlin on Gradle, HTTP servers | 1,441 / 1,494 |
+| HubSpot/jinjava | JUnit 4, reflection | 6,576 / 6,690 |
+| networknt/json-schema-validator | parameterized tests | 33,588 / 34,116 |
+| vavr-io/vavr | nested tests | 70,245 / 70,296 |
+| SkillPanel/jfairy | Spock | 671 / 2,101 |
+| mybatis/spring | Spring wiring | 213 / 213 |
+| datafaker-net/datafaker | reflection, resource data | 69,900 / 74,280 |
+| apache/commons-lang | large single module | 338,097 / 338,097 |
+
+Counts add up the undone fixes of each project. Outside agrona, jfairy and jcasbin,
+selection skipped little: these fixes sit in code most tests reach. Only agrona saved much
+time (105 s down to 34 s). 0.4.0 ran every case of jfairy and datafaker, whose Groovy
+tests and native-image metadata name production classes. Two projects still run whole:
+mybatis/spring wires the changed class in a Spring XML file, and `java.policy` in
+commons-lang names test classes in comments.
+
+The unmodified baselines run with `--observe`, which must read every report. The comparison
+ignores object addresses in test names, and does not cover test order or local mode.
+
 ### JVM suite review (2026-12-15)
 
 - The four sample baselines plus three executions per failure give **58 builds**.

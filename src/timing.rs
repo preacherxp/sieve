@@ -288,6 +288,14 @@ pub fn run(
                 .join(", ");
             (reports, Some(format!("passed only on retry: {cases}")))
         }
+        // Retries reported as separate tests, as Gradle's test-retry plugin does.
+        Ok(reports) if status.success() && !reports.mixed_cases.is_empty() => {
+            let error = format!(
+                "passed only on retry: {}",
+                Vec::from_iter(reports.mixed_cases.iter().cloned()).join(", ")
+            );
+            (reports, Some(error))
+        }
         Ok(reports)
             if reference && !crate::js::is_js(tool) && status.success() && reports.cases == 0 =>
         {

@@ -593,6 +593,8 @@ fn text_files(
     }
     let mut out = Vec::new();
     walk(workspace, workspace, outputs, keep, &mut out)?;
+    // Directory order differs by filesystem; the reported reasons should not.
+    out.sort_unstable();
     Ok(out)
 }
 
@@ -659,6 +661,42 @@ fn site_document(text: &str) -> bool {
     }
 }
 
+/// Files under `src/` that no test JVM reads, whatever the build's resource roots: metadata
+/// for GraalVM's `native-image` compiler and Gradle's own build scripts in `buildSrc`.
+fn build_time_only(path: &str) -> bool {
+    path.contains("/META-INF/native-image/")
+        || path.starts_with("buildSrc/")
+            && (path.ends_with(".gradle") || path.ends_with(".gradle.kts"))
+}
+
+/// Maven site pages and linter configuration, by path within a module whose resource roots
+/// are known to leave them out.
+fn documentation(local: &Path, text: &str) -> bool {
+    let extension = local.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let file = local.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    if local.starts_with("src/site") {
+        return matches!(
+            extension,
+            "md" | "markdown" | "apt" | "adoc" | "html" | "txt"
+        ) || local.starts_with("src/site/xdoc")
+            && extension == "xml"
+            && site_document(text);
+    }
+    if let Some(name) = local
+        .strip_prefix("src/conf")
+        .ok()
+        .and_then(|config| config.iter().next()?.to_str())
+    {
+        // `pmd-exclude.properties` and `checkstyle/import-control.xml`.
+        return ["checkstyle", "findbugs", "pmd", "spotbugs"]
+            .iter()
+            .any(|tool| name.starts_with(tool));
+    }
+    local == Path::new("src/changes/changes.xml") && site_document(text)
+        || local == Path::new("src/main/javadoc/overview.html")
+        || local.starts_with("src/main/java") && file == "package.html"
+}
+
 /// Class names spelled in the text files of source directories other than Java and Kotlin
 /// sources: bean definitions, factories, service files, and logging or mapping
 /// configuration. Values of `name` attributes, such as logger names, are left out.
@@ -670,24 +708,18 @@ fn resource_names(
     let files = text_files(workspace, false, &|path| {
         path.split('/').any(|segment| segment == "src")
             && ![".java", ".kt", ".class"].iter().any(|e| path.ends_with(e))
+            && !build_time_only(path)
     })?;
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
     let mut out = Vec::new();
     for (path, text) in files {
         // Only the invoking Maven module has verified its resource roots. Unknown
         // layouts, other modules and arbitrary XML under src/ still count.
-        if let Some(local) = site_module.and_then(|m| Path::new(&path).strip_prefix(m).ok()) {
-            if (local == Path::new("src/changes/changes.xml") || local.starts_with("src/site/xdoc"))
-                && path.ends_with(".xml")
-                && site_document(&text)
-            {
-                continue;
-            }
-            if local == Path::new("src/main/javadoc/overview.html")
-                || (local.starts_with("src/main/java") && local.ends_with("package.html"))
-            {
-                continue;
-            }
+        if site_module
+            .and_then(|m| Path::new(&path).strip_prefix(m).ok())
+            .is_some_and(|local| documentation(local, &text))
+        {
+            continue;
         }
         if text.len() > LIMIT || text.contains('\0') {
             continue;
@@ -1435,7 +1467,9 @@ pub fn affected_by(
         let service = resource
             .rsplit_once("META-INF/services/")
             .is_some_and(|(_, service)| lookup(&service.replace('.', "/")).next().is_some());
-        if service || spring(&resource) {
+        // A compiled Groovy source refers to classes in its bytecode, like a Java source.
+        let compiled = resource.ends_with(".groovy") && !owners(&resource).is_empty();
+        if service || compiled || spring(&resource) {
             continue;
         }
         if let Some(name) = names
@@ -2257,6 +2291,12 @@ mod tests {
             "b/src/site/xdoc/index.xml",
             "a/src/main/resources/src/site/xdoc/index.xml",
             "a/src/custom/mapping.xml",
+            "a/src/site/ja/markdown/mappers.md",
+            "a/src/site/resources/release-notes/RELEASE-NOTES-1.0.txt",
+            "a/src/conf/pmd-exclude.properties",
+            "a/src/conf/checkstyle/import-control.xml",
+            "a/src/conf/spring.properties",
+            "a/src/test/resources/notes.md",
         ] {
             graph.source(path, "<document>example.Type</document>");
         }
@@ -2264,13 +2304,48 @@ mod tests {
             "a/src/site/xdoc/config.xml",
             "<beans><!-- <document> -->example.Type</beans>",
         );
-        assert_eq!(resource_names(graph.temp.path(), None).unwrap().len(), 8);
+        assert_eq!(resource_names(graph.temp.path(), None).unwrap().len(), 14);
         let kept = resource_names(graph.temp.path(), Some(Path::new("a"))).unwrap();
-        assert_eq!(kept.len(), 4);
-        assert!(kept
-            .iter()
-            .all(|(path, _)| path != "a/src/site/xdoc/index.xml"
-                && path != "a/src/changes/changes.xml"));
+        let kept: Vec<&str> = kept.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            kept,
+            [
+                "a/src/conf/spring.properties",
+                "a/src/custom/mapping.xml",
+                "a/src/main/resources/src/site/xdoc/index.xml",
+                "a/src/site/xdoc/config.xml",
+                "a/src/test/resources/notes.md",
+                "b/src/site/xdoc/index.xml",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_metadata_and_compiled_groovy_sources_are_not_resources() {
+        let graph = Graph::new(vec![
+            class("a/Api", "a/Api.java", false, &[], &[]),
+            class("t/ApiSpec", "t/ApiSpec.groovy", true, &["a/Api"], &[]),
+            class("t/OtherSpec", "t/OtherSpec.groovy", true, &[], &[]),
+        ]);
+        for path in [
+            "src/main/resources/META-INF/native-image/reflect-config.json",
+            "buildSrc/src/main/kotlin/codegen.gradle.kts",
+            "src/test/groovy/t/ApiSpec.groovy",
+            "src/test/groovy/t/OtherSpec.groovy",
+        ] {
+            graph.source(path, "a.Api");
+        }
+        let changed = ["src/main/java/a/Api.java"];
+        assert_eq!(
+            graph.impact(&changed),
+            tests(&["t.ApiSpec"], &["t.OtherSpec"])
+        );
+        // A script without classes may be evaluated by any test.
+        graph.source("src/test/resources/scripts/Setup.groovy", "a.Api");
+        assert!(matches!(
+            graph.impact(&changed),
+            Impact::Fallback(reason) if reason.contains("Setup.groovy names a.Api")
+        ));
     }
 
     #[test]
