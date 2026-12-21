@@ -485,8 +485,12 @@ pub fn load(dirs: &[(PathBuf, bool)]) -> Result<Vec<Class>> {
         if !seen.insert(dir.canonicalize()?) {
             return Ok(());
         }
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
+        let mut paths = fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<Vec<_>>>()?;
+        // File systems list entries in different orders, which would change the reasons.
+        paths.sort();
+        for path in paths {
             if path.is_dir() {
                 walk(&path, test, out, seen)?;
             } else if path.extension().is_some_and(|e| e == "class") {
@@ -2661,11 +2665,7 @@ mod tests {
         assert_eq!(
             reasons,
             BTreeMap::from([
-                (
-                    "t.ArchTest".into(),
-                    "t.ArchTest → com.tngtech.archunit.junit.AnalyzeClasses (scans for classes)"
-                        .into()
-                ),
+                ("t.ArchTest".into(), "t.ArchTest (scans for classes)".into()),
                 (
                     "t.ParamTest".into(),
                     "t.ParamTest → a.Factory (changed)".into()
