@@ -173,6 +173,138 @@ fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|s| s.to_string()).collect()
 }
 
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_test_methods() {
+    test_methods(Project::of("projects/single-maven"));
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_test_methods() {
+    let p = Project::gradle("projects/single-gradle");
+    p.edit(
+        "build.gradle",
+        "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }",
+        "",
+    );
+    test_methods(p);
+}
+
+fn test_methods(p: Project) {
+    let options = ["--records", "--with", "test-methods"];
+    let calc = "src/main/java/example/Calculator.java";
+    let report = p.root().join(if p.gradle {
+        "build/test-results/test/TEST-example.CalculatorTest.xml"
+    } else {
+        "target/surefire-reports/TEST-example.CalculatorTest.xml"
+    });
+    let check = |exit, expected: &[&str]| {
+        let (code, selection, _) = p.run_with(&options, &[]);
+        assert_eq!(code, exit, "{selection:#}");
+        let xml = fs::read_to_string(&report).unwrap();
+        let actual: Vec<_> = xml.lines().filter(|l| l.contains("<testcase ")).collect();
+        assert_eq!(actual.len(), expected.len(), "{selection:#}\n{xml}");
+        for name in expected {
+            assert!(
+                actual.iter().any(|l| l.contains(&format!("name=\"{name}"))),
+                "{xml}"
+            );
+        }
+        selection
+    };
+    let both = ["add", "subtract"];
+    let full = check(0, &both);
+    p.edit(calc, "a + b", "b + a");
+    let partial = check(0, &["add"]);
+    assert_eq!(
+        names(&partial["skipped_methods"]),
+        set(&["CalculatorTest#subtract"])
+    );
+    assert_eq!(
+        partial["summary"]["cases_total"],
+        full["summary"]["cases_total"]
+    );
+    assert_eq!(p.run_with(&options, &[]).2, 0);
+    // The omitted sibling's evidence must survive a passing partial run.
+    p.edit(calc, "a - b", "a + b");
+    check(1, &["subtract"]);
+    check(1, &both);
+    p.edit(calc, "a + b", "a - b");
+    check(0, &both);
+    p.edit("src/test/java/example/CalculatorTest.java", "class CalculatorTest {",
+        "class CalculatorTest { @org.junit.jupiter.api.BeforeEach void setup() { new Calculator().add(1, 2); }");
+    check(0, &both);
+    p.edit(calc, "b + a", "a + b");
+    check(0, &both);
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn test_methods_keep_ambiguous_classes_together() {
+    let p = Project::of("projects/single-maven");
+    let options = ["--records", "--with", "test-methods"];
+    write(
+        &p.root(),
+        "src/test/java/example/SharedTest.java",
+        r#"
+        package example;
+        import org.junit.jupiter.api.*;
+        class SharedTest {
+            @BeforeAll static void setup() { new Calculator().add(1, 2); }
+            @Test void first() {}
+            @Test void second() {}
+        }
+        class MixedTest {
+            @Test void first() { new Calculator().add(1, 2); }
+            @Test void second() {}
+            @org.junit.jupiter.params.ParameterizedTest
+            @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
+            void other(int n) {}
+        }
+        class WorkerTest {
+            @Test void first() {
+                java.util.concurrent.CompletableFuture.runAsync(() -> new Calculator().add(1, 2)).join();
+            }
+            @Test void second() {}
+        }
+    "#,
+    );
+    let (code, full, _) = p.run_with(&options, &[]);
+    assert_eq!(code, 0, "{full:#}");
+    // Simulate a partial record: a missing sibling must widen the decision.
+    let record = p.root().join(".sieve/records/example.CalculatorTest.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    value["cases"]
+        .as_object_mut()
+        .unwrap()
+        .remove("subtract")
+        .unwrap();
+    fs::write(record, serde_json::to_vec(&value).unwrap()).unwrap();
+    p.edit("src/main/java/example/Calculator.java", "a + b", "b + a");
+    let (code, selected, _) = p.run_with(&options, &[]);
+    assert_eq!(code, 0, "{selected:#}");
+    assert!(selected["skipped_methods"].is_null(), "{selected:#}");
+    for (class, count) in [
+        ("SharedTest", 2),
+        ("MixedTest", 4),
+        ("WorkerTest", 2),
+        ("CalculatorTest", 2),
+    ] {
+        let report = p
+            .root()
+            .join(format!("target/surefire-reports/TEST-example.{class}.xml"));
+        assert_eq!(
+            fs::read_to_string(report)
+                .unwrap()
+                .matches("<testcase ")
+                .count(),
+            count,
+            "{class}"
+        );
+    }
+}
+
 const ALL: &[&str] = &[
     "AdditionTest",
     "ComposedGreetingTest",
@@ -809,6 +941,30 @@ fn tests_without_records_fall_back_to_static_selection_against_the_base() {
         "return result;",
     );
     p.expect("no base", ALL);
+
+    // The listener has no direct callers. Its new bytecode no longer shows why it mattered.
+    fs::remove_dir_all(p.root().join(".sieve/records")).unwrap();
+    git(
+        p.root().to_str().unwrap(),
+        &["checkout", "--", "src/main/java/example/Calculator.java"],
+    );
+    let listener = "src/main/java/example/OrderListener.java";
+    p.edit(listener, "@Component\n", "");
+    p.edit(listener, "    @Async\n    @EventListener\n", "");
+    let (code, selection, _) = p.run_with(&["--base", "HEAD"], &[]);
+    assert_eq!(code, 1, "{selection:#}");
+    let reports = success(&[
+        "fixtures",
+        "reports",
+        "--tool",
+        "maven",
+        "--workspace",
+        p.root().to_str().unwrap(),
+    ]);
+    assert_eq!(
+        reports["failed"],
+        serde_json::json!([".:unit:example.OrderFlowTest"])
+    );
 }
 
 #[test]

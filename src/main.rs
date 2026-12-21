@@ -154,6 +154,9 @@ struct Selection {
     /// Local mode: test classes dropped at discovery.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     skipped: BTreeSet<String>,
+    /// Local mode: ordinary Jupiter methods excluded within a class that still runs.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    skipped_methods: BTreeSet<String>,
     /// Why each test class ran: how it reaches a change (class level), or why it ran or was
     /// dropped (local mode).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -406,6 +409,7 @@ impl Config {
             dependencies_changed: BTreeSet::new(),
             stable_constants: BTreeSet::new(),
             skipped: BTreeSet::new(),
+            skipped_methods: BTreeSet::new(),
             reasons: BTreeMap::new(),
             speedups: BTreeMap::new(),
             summary: None,
@@ -530,6 +534,7 @@ impl Config {
             dependencies_changed: BTreeSet::new(),
             stable_constants: BTreeSet::new(),
             skipped: BTreeSet::new(),
+            skipped_methods: BTreeSet::new(),
             reasons: BTreeMap::new(),
             speedups: BTreeMap::new(),
             summary: None,

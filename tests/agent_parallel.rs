@@ -87,6 +87,11 @@ fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
         .iter()
         .find(|test| test["name"] == "example.EarlyTest")
         .unwrap();
+    assert!(early["cases"].is_null(), "{early:#}");
+    assert_eq!(
+        early["methods"],
+        serde_json::json!(["example/Early#worker()V"])
+    );
     assert!(
         !early["methods"]
             .as_array()
@@ -123,7 +128,11 @@ fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
         .unwrap();
     assert_eq!(
         independent["methods"],
-        serde_json::json!(["example/Independent#test()V"])
+        serde_json::json!([
+            "example/Independent#test()V",
+            "sieve/agent/ParallelEvidence$Context#find()Ljava/lang/Object;",
+            "sieve/agent/ParallelEvidence$Repository#find()Ljava/lang/Object;"
+        ])
     );
     assert_eq!(independent["files"], serde_json::json!([]));
     let repeated = &plans[1]["tests"];

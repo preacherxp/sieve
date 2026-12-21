@@ -12,10 +12,17 @@ import org.junit.platform.launcher.TestPlan;
 /** Attributes probe hits to the running top-level test class and records its outcome. */
 public final class Listener implements TestExecutionListener {
     private volatile TestPlan plan;
+    private boolean split;
 
     @Override
     public void testPlanExecutionStarted(TestPlan testPlan) {
         plan = testPlan;
+        if (State.testMethods()) {
+            var config = testPlan.getConfigurationParameters();
+            split = !config.getBoolean("junit.jupiter.execution.parallel.enabled").orElse(false)
+                    && config.get("junit.jupiter.testinstance.lifecycle.default").orElse("per_method")
+                            .equalsIgnoreCase("per_method");
+        }
     }
 
     @Override
@@ -24,7 +31,21 @@ public final class Listener implements TestExecutionListener {
             return;
         }
         if (id.getSource().orElse(null) instanceof ClassSource c && id.isContainer()) {
-            State.classStarted(State.top(c.getClassName()));
+            String top = State.top(c.getClassName());
+            State.classStarted(top);
+            // Avoid collecting and shipping per-method hits for mixed test classes.
+            if (split) {
+                for (TestIdentifier child : plan.getChildren(id)) {
+                    if (child.isContainer() || !(child.getSource().orElse(null) instanceof MethodSource m)
+                            || !Filter.ordinary(m, child.getUniqueId())) {
+                        State.classOnly(top);
+                        break;
+                    }
+                }
+            }
+        } else if (split && !id.isContainer() && id.getSource().orElse(null) instanceof MethodSource m
+                && Filter.ordinary(m, id.getUniqueId())) {
+            State.methodStarted(m.getClassName(), m.getMethodName());
         }
     }
 
@@ -40,6 +61,9 @@ public final class Listener implements TestExecutionListener {
         // Parameterized and repeated tests are containers too, with a method source.
         if (id.isContainer() && id.getSource().orElse(null) instanceof ClassSource c) {
             State.classFinished(State.top(c.getClassName()));
+        } else if (split && !id.isContainer() && id.getSource().orElse(null) instanceof MethodSource m
+                && Filter.ordinary(m, id.getUniqueId())) {
+            State.methodFinished(m.getClassName(), m.getMethodName());
         }
     }
 

@@ -9,7 +9,12 @@ import sieve.probe.Probe;
 
 /** Exercises real overlap, worker-thread reads, and a Spring context reused after overlap. */
 public final class ParallelEvidence {
-    public static final class Context {
+    public interface Repository {
+        Object find();
+    }
+
+    public static final class Context implements Repository {
+        public Object find() { return this; }
         public Object getBeanFactory() { return this; }
     }
 
@@ -65,10 +70,16 @@ public final class ParallelEvidence {
 
         State.classStarted("example.IndependentTest");
         Probe.hit(State.method("example/Independent#test()V"));
+        var find = Repository.class.getMethod("find");
+        Probe.invocation(find, new Object());
+        Probe.invocation(find, first);
         State.classFinished("example.IndependentTest");
 
         // A singleton created on a background thread finishes after the next class started.
         State.classStarted("example.EarlyTest");
+        State.methodStarted("example.EarlyTest", "async");
+        CompletableFuture.runAsync(() -> Probe.hit(State.method("example/Early#worker()V"))).join();
+        State.methodFinished("example.EarlyTest", "async");
         CyclicBarrier lazy = new CyclicBarrier(2);
         Thread background = new Thread(() -> {
             Bucket before = Probe.singletonStarting(first);
@@ -94,10 +105,12 @@ public final class ParallelEvidence {
         State.flush();
 
         State.classStarted("example.RepeatedTest");
+        State.methodStarted("example.RepeatedTest", "first");
         Probe.hit(State.method("example/Repeated#first()V"));
         State.classStarted("example.PartnerTest");
         Probe.hit(State.method("example/Partner#test()V"));
         State.classFinished("example.PartnerTest");
+        State.methodFinished("example.RepeatedTest", "first");
         State.classFinished("example.RepeatedTest");
         State.flush();
         State.classStarted("example.RepeatedTest");

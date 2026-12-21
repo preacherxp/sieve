@@ -43,6 +43,8 @@ final class State {
 
     private static final class Run {
         final Bucket own = new Bucket();
+        final Map<String, Bucket> cases = new LinkedHashMap<>();
+        boolean ambiguous;
         final Set<Bucket> contexts = Collections.newSetFromMap(new IdentityHashMap<>());
         Cohort cohort;
         boolean failed;
@@ -60,6 +62,7 @@ final class State {
     private static final Map<Object, Bucket> CONTEXTS = new java.util.WeakHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger INSTRUMENTED = new java.util.concurrent.atomic.AtomicInteger();
     private static final Set<String> DROPPED = new TreeSet<>();
+    private static final Set<String> DROPPED_METHODS = new TreeSet<>();
     private static final Set<String> FLUSHED = new LinkedHashSet<>();
     private static final Map<String, Integer> ACTIVE = new LinkedHashMap<>();
     private static final Map<Bucket, Cohort> OWNERS = new IdentityHashMap<>();
@@ -164,6 +167,10 @@ final class State {
         return workspace != null && !mode.equals("off");
     }
 
+    static boolean testMethods() {
+        return "true".equals(options.getProperty("test_methods"));
+    }
+
     static int method(String name) {
         return IDS.computeIfAbsent(name, key -> {
             synchronized (METHODS) {
@@ -263,7 +270,7 @@ final class State {
                 Set<String> names = new TreeSet<>();
                 for (String line : Files.readAllLines(out, StandardCharsets.UTF_8)) {
                     if (!line.isBlank()) {
-                        names.add(line.trim());
+                        names.add(line);
                     }
                 }
                 skip = names;
@@ -282,9 +289,43 @@ final class State {
         DROPPED.add(name);
     }
 
+    static synchronized void droppedMethod(String key) {
+        DROPPED_METHODS.add(key);
+    }
+
+    static synchronized void classOnly(String name) {
+        RUNS.get(name).ambiguous = true;
+    }
+
+    static synchronized void methodStarted(String name, String method) {
+        Run run = RUNS.get(name);
+        if (run == null || !ACTIVE.containsKey(name)) {
+            return;
+        }
+        if (run.ambiguous || run.cohort.shared || run.spring || Probe.current != run.own
+                || run.cases.containsKey(method)) {
+            run.ambiguous = true;
+            return;
+        }
+        Bucket bucket = new Bucket(Thread.currentThread());
+        run.cases.put(method, bucket);
+        run.cohort.buckets.add(bucket);
+        Probe.current = bucket;
+    }
+
+    static synchronized void methodFinished(String name, String method) {
+        Run run = RUNS.get(name);
+        if (run != null && Probe.current == run.cases.get(method)) {
+            Probe.current = run.own;
+        } else if (run != null) {
+            run.ambiguous = true;
+        }
+    }
+
     static synchronized void classStarted(String name) {
         inputs();
         if (ACTIVE.containsKey(name)) {
+            RUNS.get(name).ambiguous = true;
             ACTIVE.put(name, ACTIVE.get(name) + 1);
             return;
         }
@@ -294,6 +335,7 @@ final class State {
             cohort.shared = true;
         }
         Run run = RUNS.computeIfAbsent(name, key -> new Run());
+        run.ambiguous |= run.cohort != null;
         // One class can execute again under another engine or launcher plan in the same JVM.
         if (run.cohort != null && run.cohort.shared) {
             run.contexts.addAll(run.cohort.buckets);
@@ -509,18 +551,34 @@ final class State {
             Set<String> methods = new TreeSet<>();
             Set<String> files = new TreeSet<>();
             for (Bucket bucket : buckets) {
-                methods.addAll(bucket.invocations());
-                boolean[] seen = bucket.methods();
-                for (int i = 0; i < seen.length && i < names.length; i++) {
-                    if (seen[i]) {
-                        methods.add(names[i]);
-                    }
-                }
+                methods.addAll(hits(bucket, names));
                 files.addAll(bucket.files());
             }
             out.append(first ? "" : ",").append("{\"name\":");
             first = false;
             string(out, entry.getKey());
+            // The empty key holds class-wide work. Always keep the aggregate class record.
+            boolean split = !run.cases.isEmpty() && !run.ambiguous && !run.spring && !run.cohort.shared
+                    && run.contexts.isEmpty() && run.cases.values().stream().noneMatch(Bucket::crossedThreads);
+            if (split) {
+                out.append(",\"cases\":{\"\":");
+                strings(out, projectMethods(methods));
+            }
+            for (var test : run.cases.entrySet()) {
+                Bucket bucket = test.getValue();
+                List<String> seen = hits(bucket, names);
+                methods.addAll(seen);
+                files.addAll(bucket.files());
+                if (split) {
+                    out.append(',');
+                    string(out, test.getKey());
+                    out.append(':');
+                    strings(out, projectMethods(seen));
+                }
+            }
+            if (split) {
+                out.append('}');
+            }
             out.append(",\"passed\":").append(!run.failed);
             out.append(",\"spring\":").append(run.spring);
             out.append(",\"methods\":");
@@ -529,7 +587,24 @@ final class State {
             strings(out, new ArrayList<>(files));
             out.append('}');
         }
-        return out.append("]}\n").toString();
+        out.append("],\"dropped_methods\":");
+        strings(out, new ArrayList<>(DROPPED_METHODS));
+        return out.append("}\n").toString();
+    }
+
+    private static List<String> hits(Bucket bucket, String[] names) {
+        List<String> methods = new ArrayList<>(bucket.invocations());
+        boolean[] seen = bucket.methods();
+        for (int i = 0; i < seen.length && i < names.length; i++) {
+            if (seen[i]) {
+                methods.add(names[i]);
+            }
+        }
+        return methods;
+    }
+
+    private static List<String> projectMethods(java.util.Collection<String> methods) {
+        return methods.stream().filter(m -> !m.startsWith(Probe.JAR)).toList();
     }
 
     private static void object(StringBuilder out, Properties values) {

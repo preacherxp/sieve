@@ -204,23 +204,26 @@ final class Transformer implements ClassFileTransformer {
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
         boolean factory = reader.getClassName().equals(FACTORY_BEANS);
         String method = factory ? "getObjectFromFactoryBean" : "getSingleton";
-        String targetDescriptor = factory
-                ? "(Lorg/springframework/beans/factory/FactoryBean;Ljava/lang/String;Z)Ljava/lang/Object;"
-                : "(Ljava/lang/String;Lorg/springframework/beans/factory/ObjectFactory;)Ljava/lang/Object;";
-        // FactoryBean products conservatively share their factory's context evidence.
-        Object[] arguments = factory
-                ? new Object[] {FACTORY_BEANS, "org/springframework/beans/factory/FactoryBean", "java/lang/String", Opcodes.INTEGER}
-                : new Object[] {SINGLETONS, "java/lang/String", "org/springframework/beans/factory/ObjectFactory"};
-        int token = arguments.length;
         boolean[] found = {false};
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
             @Override
             public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 MethodVisitor next = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (!name.equals(method) || !descriptor.equals(targetDescriptor)
-                        || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                if (!name.equals(method) || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                     return next;
                 }
+                // Spring 7.1 adds requiredType before the bean name. The handler needs the exact frame.
+                Object[] arguments;
+                if (!factory && descriptor.equals("(Ljava/lang/String;Lorg/springframework/beans/factory/ObjectFactory;)Ljava/lang/Object;")) {
+                    arguments = new Object[] {SINGLETONS, "java/lang/String", "org/springframework/beans/factory/ObjectFactory"};
+                } else if (factory && descriptor.equals("(Lorg/springframework/beans/factory/FactoryBean;Ljava/lang/String;Z)Ljava/lang/Object;")) {
+                    arguments = new Object[] {FACTORY_BEANS, "org/springframework/beans/factory/FactoryBean", "java/lang/String", Opcodes.INTEGER};
+                } else if (factory && descriptor.equals("(Lorg/springframework/beans/factory/FactoryBean;Ljava/lang/Class;Ljava/lang/String;Z)Ljava/lang/Object;")) {
+                    arguments = new Object[] {FACTORY_BEANS, "org/springframework/beans/factory/FactoryBean", "java/lang/Class", "java/lang/String", Opcodes.INTEGER};
+                } else {
+                    return next;
+                }
+                int token = arguments.length;
                 found[0] = true;
                 return new MethodVisitor(Opcodes.ASM9, next) {
                     private final Label start = new Label();
@@ -319,7 +322,7 @@ final class Transformer implements ClassFileTransformer {
             }
             if ((access & Opcodes.ACC_PRIVATE) == 0) {
                 code.visitLdcInsn(id);
-                code.visitMethodInsn(Opcodes.INVOKESTATIC, PROBE, "hit", HIT, false);
+                code.visitMethodInsn(Opcodes.INVOKESTATIC, PROBE, "library", HIT, false);
             }
         });
         if (INVOCATIONS.contains(new ClassReader(bytes).getClassName()) && !found[0]) {

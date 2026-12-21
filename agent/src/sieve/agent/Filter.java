@@ -27,10 +27,22 @@ public final class Filter implements PostDiscoveryFilter {
                     State.dropped(top);
                     return FilterResult.excluded("sieve: unchanged test record");
                 }
+                if (State.testMethods() && source instanceof MethodSource m && name.equals(top)) {
+                    String key = name + "#" + m.getMethodName();
+                    if (skip.contains(key) && ordinary(m, descriptor.getUniqueId().toString())) {
+                        State.droppedMethod(key);
+                        return FilterResult.excluded("sieve: unchanged test method");
+                    }
+                }
             }
         } catch (RuntimeException error) {
             State.error("filter: " + error);
         }
         return FilterResult.included(null);
+    }
+
+    static boolean ordinary(MethodSource source, String id) {
+        return id.equals("[engine:junit-jupiter]/[class:" + source.getClassName()
+                + "]/[method:" + source.getMethodName() + "()]");
     }
 }
