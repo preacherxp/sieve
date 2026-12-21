@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/preacherxp/sieve/master/install.sh 
 ```
 
 It installs to `~/.local/bin` (override with `SIEVE_INSTALL_DIR`) and verifies the
-release checksum. Set `SIEVE_VERSION=v0.3.0` to pin a release; `sieve --version` prints
+release checksum. Set `SIEVE_VERSION=v0.4.0` to pin a release; `sieve --version` prints
 the installed one. Releases are built by `.github/workflows/release.yml` when a `v*` tag
 matching the version in `Cargo.toml` is pushed.
 
@@ -179,9 +179,11 @@ A single-module package uses `".": []`. The conventional source layout is
    tests skipped), Gradle `:<module>:check` per selected module.
 
 Any other changed path selects `ALL`, with one Maven exception. When the only such paths are
-`pom.xml` files of modules or of the aggregators above them, `run` and `select` read every
-module's effective model at the merge base, in a temporary Git worktree, and in the
-workspace (two `help:effective-pom` runs), and compare them:
+`pom.xml` files of modules or of the aggregators above them, `run` and `select` compare each
+module's effective model in the workspace with its model at the merge base in a
+temporary Git worktree. Sieve normally starts `help:effective-pom` once per
+revision. The graph check reuses the current models within this invocation; a module
+that cannot be matched to the reactor output still needs its own lookup.
 
 - A difference outside `<dependencies>`, `<dependencyManagement>` and `<properties>`, such
   as a plugin version or setting, a profile, a repository, or an added or removed module,
@@ -266,6 +268,19 @@ sieve run --base origin/main --task verify -- -Pci
 sieve run --base origin/main --task check --task integrationTest --task jacocoTestReport
 ```
 
+For repeated local edits in a Kotlin/Maven checkout that supports incremental
+compilation, start from a passing clean build and reuse its compiler cache:
+
+```bash
+sieve run --full --task clean --task test -- -Dkotlin.compiler.incremental=true
+sieve run --base HEAD --task test -- -Dkotlin.compiler.incremental=true
+```
+
+This example runs the `test` phase. Use `verify` in both commands when that is
+the required lifecycle. Rebuild cleanly after deletions, renames or build changes:
+clearing XML does not remove stale class files. The [JVM pilot](jvm-project-pilot-2026-12-16.md)
+compares clean and incremental runs on Jackson Kotlin.
+
 Sieve clears conventional native test XML before these runs, so report consumers see
 this invocation's tests. Coverage remains the native report task's responsibility:
 use `--task clean` or fresh coverage destinations when old execution data could survive.
@@ -339,7 +354,10 @@ project has only one. Add `"class_level": true` to narrow a module selection to 
 classes. It is opt-in because static analysis has blind spots (below); `refresh` preserves
 that choice. `run` selects inside the one build that runs the tests, once the selected
 modules compiled. On Gradle, the init script's `impactSelect` task runs after they compile
-and before their `Test` tasks, and calls `sieve classes`. On Maven, a Sieve core extension,
+and before their `Test` tasks, and calls `sieve classes`. For a subset, Gradle filters
+both test names and the exact class files of excluded tests. When this leaves no
+candidate files in a suite, its task actions can still run without starting a test JVM.
+On Maven, a Sieve core extension,
 loaded with `-Dmaven.ext.class.path`, decides each module right before Surefire or Failsafe
 runs its tests, when the module and every module it depends on have compiled: their classes
 are the only ones its tests can reach. Changes in other modules do not count for it. The
@@ -353,7 +371,8 @@ selector reads the class files of every module it considers:
 - A changed or affected type affects its subtypes. A changed implementation affects
   callers of its interfaces and superclasses, because they may run it through DI or
   `ServiceLoader`, but not the other implementations. A subtype that also calls through
-  its supertype (a decorator) is a caller.
+  its supertype (a decorator) is a caller. A direct `super.teardown()` alone
+  cannot dispatch to a sibling's override. Changing the base still selects both.
 - Compilers copy non-private constants (`static final` fields, and `final` instance fields
   with a constant initializer) into callers without a reference. When a changed class
   declares one, every class whose source names the constant or its class is affected, and
@@ -389,13 +408,22 @@ selector reads the class files of every module it considers:
 - Tests that find classes by scanning (ArchUnit, Spring Modulith `ApplicationModules`,
   JUnit suites selecting packages or class-path resources, Cucumber, ClassGraph,
   Reflections) leave no reference to what they check, so any change selects them.
+- A reached JUnit 3 test that calls `suite()` returning `junit.framework.Test`
+  and `TestSuite.addTest(Test)` keeps `MODULES`. Native class-file exclusions
+  cannot filter child tests assembled by the suite itself.
 - A class named in a text file under `src/` (Spring XML, logging or mapping configuration,
   a service file of a library type such as a JUnit extension) may run wherever the file is
   read. When such a class reaches a change, selection falls back to `MODULES`, as for a
   changed resource. `name` attributes such as logger names do not count, and service files
   of project types are followed through their supertypes. Classes named in Spring's
   `META-INF/spring.factories` and `META-INF/spring/*.imports` join every context and slice
-  instead.
+  instead. For the current Maven module, the extension checks effective main
+  and test resource roots before excluding documentation from this scan:
+  `src/site/xdoc/**/*.xml` and `src/changes/changes.xml` with a `document` root,
+  `src/main/javadoc/overview.html` and `package.html` under `src/main/java`.
+  Overlapping resource roots that may copy these files, extra classpath entries
+  or unavailable build information retain the scan. Editing those files still
+  selects their module.
 - Test classes reaching a change emit `SUBSET` with their binary names in `tests`, and
   `reasons` shows how each reaches it, such as
   `a.ServiceTest → a.Service → a.Api, implemented by a.Impl (changed)`. None reaching it
@@ -403,15 +431,24 @@ selector reads the class files of every module it considers:
   executing tests.
 
 A changed Java or Kotlin source whose code equals the merge base's, because only comments,
-Javadoc, indentation or line breaks differ, changes no class: `run` and `select` list it
-under `unchanged_code` and leave it out. Spacing that joins or splits tokens, any literal,
-a Unicode escape, a Kotlin string template, or a file new since the base still counts as a
-change.
+Javadoc, indentation or Java line breaks differ, changes no class: `run` and `select` list it
+under `unchanged_code` and leave it out. A Kotlin newline between tokens can end a
+statement, so moving one counts as a change. Spacing that joins or splits tokens,
+edits inside literals and files new since the base count as changes. Java strings
+containing literal `\\u` or Unicode escapes such as `\u0000` and simple Kotlin
+templates such as `${user.name}` are compared verbatim. Escapes that could alter
+quotes, comments or line breaks and templates with nested code still prevent a
+cosmetic match.
 
 Selection falls back to `MODULES` for a changed non-Java/Kotlin file under `src/`
 (resources included), a deleted source, `package-info.java`/`module-info.java`, a source
 with no compiled class, a class named in a resource that reaches the change, or unreadable
-class files. Build inputs still select `ALL`.
+class files. If a source loses an annotation, or the comparison cannot parse a previously
+annotated source, Sieve keeps the selected modules' tests. For example, removing a Spring
+listener can erase the only evidence that context tests used it. This check compares
+annotation names and counts per file. The reason distinguishes a decreased count
+from an inconclusive scan. Moving an annotation within a file or changing
+what its import resolves to can still escape it. Build inputs still select `ALL`.
 
 Resources that tests reach only through the code generated from them, such as OpenAPI
 specifications, can be declared as workspace-relative globs (Maven only):
@@ -433,7 +470,11 @@ On Maven, Surefire and Failsafe read an excludes file listing the module's unsel
 classes, after the excludes file the POM configures, so POM includes and the
 unit/integration split stay in effect; the file also repeats Surefire's default `**/*$*`
 exclude, which an excludes file otherwise drops. When the extension cannot apply it, the
-module runs every test and the build log says so. A changed `generated` input, or a build
+module runs every test and the build log says so. For example, on Apache Curator
+the Develocity 1.22.2 proxy hides the plugin fields. Check for `[sieve] every
+test of this module runs` and confirm the actual inventory in XML. The
+[Curator benchmark](performance.md#apache-curator-unit-job) disables that
+extension in both builds. A changed `generated` input, or a build
 that loads its own extensions through `maven.ext.class.path`, compiles first
 (`clean test-compile -pl <selected> -am`) and starts Maven again with
 `-Dsurefire.excludesFile` and `-Dfailsafe.excludesFile`; that second build skips `clean` and
@@ -444,6 +485,23 @@ selection without classes skips them, and the selection file is a task input, so
 result never stands for another selection. `select` stays module-level because it does
 not compile; `--output` receives the refined decision before any test runs on Gradle, and
 when the build ends on Maven. `refresh` preserves the flag.
+
+**Explicit construction (experimental).** With `class_level` enabled, set
+`"explicit_construction": true` in `impact.json` only if internal Java implementations
+are constructed by the project's own code and tests run independently. For example,
+when a factory creates an internal listener, a change to the listener's dependency
+still reaches the factory and its tests. It need not reach every test using a
+different listener through the same interface.
+
+This applies only to indirectly reached, non-public concrete Java types with
+no zero-argument constructor, no known subclasses, and a constructor reference
+from another project class (production code for production types). Direct edits,
+duplicate definitions, annotated classes or members, known DI components and types
+named in source resources retain normal dispatch. `refresh` preserves the setting.
+Leave it off for external factories, reflective creation, deserialization, shared
+registries or other ways to obtain these objects outside the visible construction
+paths. It defaults to off and does not change local test records. Compare with
+`--observe` and independent full runs before adopting it.
 
 Static analysis still cannot see classes named in resources outside `src/`, reflection
 built from non-constant strings, context tests whose composed annotation lives in a
@@ -627,6 +685,40 @@ ran without the agent reporting it in a failed build, counts as failed, and a bu
 test failures were ignored does not count as passing. `--output` gives a reason for
 every test class, and lists dropped ones under `skipped`; build reports omit them.
 
+### Individual test methods
+
+On single-module Maven or Gradle projects, opt in on **both** the passing run and
+subsequent edits:
+
+```sh
+sieve run --records --with test-methods
+# Edit a production method body, then repeat the command.
+sieve run --records --with test-methods
+```
+
+In an eligible class, Sieve runs the tests that executed **any** changed production
+method. For example, changing `Calculator.add` can run `CalculatorTest.add` and
+skip `CalculatorTest.subtract`. The selection JSON still lists `CalculatorTest`
+under `tests`; `skipped_methods` lists the omitted `example.CalculatorTest#subtract`.
+Native XML shows what actually ran. Partial classes keep their earlier full-class
+timings; estimated savings count only whole skipped classes.
+
+This requires independent, sequential JUnit Jupiter tests with a fresh instance
+per method. The passing record must cover every declared no-argument `@Test`
+in the class, including each test's own method entry. `@BeforeEach` and
+`@AfterEach` work counts toward each test that ran it. Evidence accumulates
+across passes, including siblings omitted on a partial run.
+
+Sieve keeps class selection for Spring contexts, inherited or nested tests,
+parameterized tests, class-wide lifecycle hooks, parallel execution, project
+calls on worker threads and ambiguous or missing evidence. A failed class runs
+as a whole until it passes. Changes to shared setup, constructors, class shapes,
+resources, dependencies or recorded files cannot trigger method exclusions.
+Explicit native requests, `must_run` and `--full` take precedence. This option
+is for local records only; it cannot be combined with `--ci`.
+
+### Plain Maven
+
 Plain Maven can use test records through the agent option:
 
 ```bash
@@ -677,6 +769,8 @@ local and `--ci` runs of a Maven build that loads jgitver skip it by default.
 
 - `reuse`: `TESTCONTAINERS_REUSE_ENABLE=true`, so containers declared `withReuse(true)`
   survive between runs.
+- `test-methods`: use [individual test methods](#individual-test-methods) for eligible
+  Jupiter classes in local Maven or Gradle runs.
 - `jgitver`: `-Djgitver.skip=true` when `.mvn/extensions.xml` loads jgitver, on by default.
   jgitver stamps the commit into the project version and the test JVM's `jgitver.*`
   properties, so every commit would change filtered resources that embed the version, such
@@ -685,6 +779,11 @@ local and `--ci` runs of a Maven build that loads jgitver skip it by default.
   key the same records.
 - `repackage`: skip Spring Boot packaging with `-Dspring-boot.repackage.skip=true`.
   `build-info` still runs because applications read it; its timestamp is not hashed.
+- `kotlin-incremental`: for Maven projects using the Kotlin compiler, run
+  `sieve run --records --with kotlin-incremental -- test`. This passes
+  `-Dkotlin.compiler.incremental=true` and cleans on switching the speed-up
+  on or off. Keep the same option on subsequent edits to reuse compiler output.
+  Supply the property either through the speed-up or after `--`, not both.
 - `mvnd`: the daemon forks test JVMs with its own environment,
   which may not carry the agent option. It applies only without `--executable`.
 
@@ -780,6 +879,8 @@ The repository runs these checks on pushes, pull requests, and manual runs:
    edge-case fixture mutations on both build tools, and class-level selection across
    every mutation. The edge jobs also run the native graph, class-level, and Gradle
    configuration-cache checks; a samples job per tool runs the native sample mutations.
+   On pull requests the Maven samples job also checks the pinned Apache Commons Text
+   regression against both the ordinary and deliberately broken selectors.
    The local-mode record checks run in three shards (`scripts/ci-records-shard.sh`).
 4. **All tests:** separate Maven and Gradle jobs execute the full suite on the same
    revision, in parallel with the selected stage. Six Testcontainers tests also run on every
@@ -1023,14 +1124,27 @@ then replay its recent first-parent commits.
 sieve replay --workspace . --commits 20 --run --output /tmp/replay.json
 ```
 
-Each commit is replayed in a shared clone: its parent and its tree are each committed
-with the workspace's `impact.json` (and Maven adapter), so the compared change is exactly
-the commit's. Without `--run`, only selections are recorded. With `--run`, every commit
+Each commit is replayed in a shared clone. Its parent and its tree use the same
+workspace configuration and Maven adapter policy. Both use the parent's build
+fingerprint so a build edit triggers the usual graph checks without producing an
+artificial `impact.json` edit. Without `--run`, the preview uses the requested
+executable and build flags. With `--run`, Sieve takes the selection directly from
+the measured run, including any class-level refinement. Each commit
 runs `sieve run --full` and `sieve run --base PARENT` from clean trees with the same build
 arguments. The report lists selection modes, test cases, seconds, and **missed
 failures**: tests failing in the full run whose failures the selected run did not reproduce.
+For JVM runs, `failed` lists classes; `failed_cases` (when nonempty) lists
+`[module:suite:class, native case name, failure or error]` triples. A different
+failure in the same class does not count as a match. `missed` lists a wholly
+missed class once and identifies individual missing cases within classes that
+still failed. Planted runs include `full_failed_cases` and `selected_failed_cases`.
 The command exits with 1 for missed failures or build/report problems that prevent
-validation. Pass failure-ignore flags so full runs
+validation. A full JVM reference with no executed test cases is inconclusive,
+even if the build succeeds. XML `flakyError` or `flakyFailure` on either side
+also makes the pair inconclusive: `report_error` names cases that passed only
+on retry. Those classes cannot provide complete execution receipts.
+A selected `NONE` run can legitimately execute zero
+cases. Pass failure-ignore flags so full runs
 collect every failure only during evaluation (for Maven, append
 `-- -Dmaven.test.failure.ignore=true`); never add them to production test execution.
 
@@ -1039,17 +1153,28 @@ appears on stderr and, with `--output /tmp/replay.json`, in `/tmp/replay.json.md
 logs remain in `/tmp/replay.json.logs`. Preview runs without `--run` show selections
 without claiming measured savings. Run reports compare full and selected build wall time
 overall and by selection mode, excluding skipped or inconclusive pairs. The report also
-excludes pairs with differing failures, missing/invalid timing data, or unequal caches (a
+excludes pairs with differing failures or exit codes, missing/invalid timing data, or unequal caches (a
 run that fetched dependencies or images the other reused; see
 [When a selected run is not faster](#when-a-selected-run-is-not-faster)). It shows failure
 evidence and counts of full-suite selection reasons; inspect JSON for each commit's
 details. An intentional `ALL` run is not necessarily a fallback.
 
-Real histories rarely contain failing commits, so `--run --plant` also plants a bug in each
-commit's first changed hunk of main Java or Kotlin code (a negated condition, a flipped
+The separate Java/Kotlin feedback line covers usable pairs with a `.java` or
+`.kt` change under `src/main`, passing exits, no reported failures and tests
+executed on both sides. It includes `ALL` and mixed source/test edits, excludes
+`NONE`, and reports median times and slowdowns. For full runs of at least 20
+minutes it counts how many selected runs finished within 5 minutes. These are
+single observations; [repeat matched pairs](../issues/23-slow-jvm-feedback.md)
+before drawing conclusions.
+
+Real histories rarely contain failing commits, so `--run --plant` also plants a bug in
+the first changed hunk of main Java or Kotlin code (a negated condition, a flipped
 comparison, swapped arithmetic, a default return value, or a dropped call; mutants that do
 not compile are skipped), runs the selection and the full suite again with it, and
-restores the file. `planted` in each record and `summary.planted` count planted bugs that
+restores the file. Both `--run` and `--walk` skip planting when the unmodified
+reference fails or is inconclusive, including failures reported in XML despite a
+zero exit code. The original failures still count in the comparison.
+`planted` in each record and `summary.planted` count planted bugs that
 were exercised, detected by the full suite, and missed by the selection; a miss also
 makes the command exit with 1. `SIEVE_BROKEN_SELECTOR=1` drops every selected test, never
 the full reference, so a planted run with it must report misses.
@@ -1084,8 +1209,9 @@ a limited part of the tests. For each repository:
    measured source-change savings with installation and maintenance effort before
    expanding the rollout.
 
-See [coverage and remaining cases](test-coverage.md) and
-[measurements](performance.md) for evidence and limits.
+See the [eight-project JVM pilot](jvm-project-pilot-2026-12-16.md) for
+production and test-only edits, [coverage and remaining cases](test-coverage.md)
+and [measurements](performance.md) for evidence and limits.
 
 ## Limits
 

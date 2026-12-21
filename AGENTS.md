@@ -1,4 +1,21 @@
-# Agent instructions: GitHub Actions integration
+# Working on Sieve
+
+Use [ARCHITECTURE.md](ARCHITECTURE.md) to locate the selection path you are
+changing and [CONTEXT.md](CONTEXT.md) for terminology. Check user-facing
+behavior against [docs/reference.md](docs/reference.md).
+
+- Widen selection when analysis is uncertain. An unclassified change selects
+  `ALL`. Propagate build and test failures.
+- Keep fixture expectations in `scenarios.json` independent of the selector.
+  Discard incomplete local records if a probe may have missed a read.
+- For Rust changes, run `cargo fmt --check`,
+  `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`.
+  See [Development](README.md#development) for JVM fixtures, local records
+  and JavaScript integration checks.
+- When handing work to another agent, include the changed files, checks run
+  and any remaining failures or unverified behavior.
+
+# GitHub Actions integration
 
 Apply these instructions when adding or changing Sieve integration in an existing
 repository's GitHub Actions CI. Keep changes focused on the requested integration.

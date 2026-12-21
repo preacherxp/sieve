@@ -286,18 +286,35 @@ for parallel CI. No speed percentage should be inferred from test counts alone.
   resources, test artifacts, root tests, native failures, cycles, clean reports,
   active default profiles, custom Gradle Test task, and stale graph refresh, now
   through scoped `-pl … -am` / `:module:check` builds with stale reports of unbuilt
-  modules removed. Single-module class-level runs (Maven/Gradle), and Gradle
+  modules removed. Single-module class-level runs (Maven/Gradle), a Maven site
+  document both outside and inside the test resource roots, and Gradle
   configuration-cache runs for module-level and multi-module class-level selection.
 - `fixtures verify --selected --class-level`: every mutation on the multi-module
   fixtures with bytecode selection; required tests, expected failures, and the exact
   executed inventory are checked by the independent oracle.
 - `src/classes.rs` unit tests: supertype dispatch without sibling implementations,
-  decorators, constant users found by source names, DI components reaching context
-  tests through composed annotations and inherited configuration.
+  direct `super` calls alongside virtual calls to the same method, decorators,
+  constant users found by source names, DI components reaching context
+  tests through composed annotations and inherited configuration, reached JUnit 3
+  suite aggregators, and module-local Maven documentation detection.
   Unsupported layout checks exercise real Gradle with local placeholder plugin IDs;
   they do not build Android/KMP applications.
 - `tests/oracle.rs`: complete-verifier negative cases, atomic safe mutations,
   benchmark sample accounting and correctness gate.
+- `tests/native_tasks.rs`: a Maven case checks Surefire 3.0.0-M5 keeps native
+  exclusions and fails on a selected defect.
+  An explicit-construction case on both builds compares full and selected XML:
+  the factory's callback still fails while an unrelated callback is skipped.
+- `tests/replay.rs`: a different failing sibling or an error replacing an
+  assertion failure cannot validate a JVM selection. `src/replay.rs` checks
+  source-edit medians, slowdowns and exclusions for unusable timing pairs.
+- `tests/records.rs` (`test_methods`, ignored): Maven and Gradle XML verifies
+  individual Jupiter methods, retained sibling evidence, failure retries, the
+  no-build shortcut and shared setup. Maven also exercises incomplete records,
+  parameterized siblings, class setup and worker-thread calls.
+- `tests/agent_parallel.rs`: the Spring probe records an interface-only method
+  and a concrete implementation without discarding either invocation. Project
+  hits on worker threads stay in the aggregate record and prevent method splits.
 - `tests/workflows.rs`: executes the workflow's actual event-selection shell,
   quoting/failure paths, scenario scheduling completeness, parallel job cost sums.
 - `tests/cli.rs` and compatibility workflow retain JVM/Kotlin installation checks.
@@ -323,19 +340,43 @@ for parallel CI. No speed percentage should be inferred from test counts alone.
 
 ## Standalone robustness samples
 
-Two additional examples run without Docker or external services:
+Four examples run without Docker or external services:
 
 | Sample | Dependency paths and mutations |
 | --- | --- |
-| [Runtime plugins](../samples/runtime-plugins/README.md) | Maven runtime dependency, `ServiceLoader`, provider properties, deleted service registration, parameterized Failsafe tests, independent status code, build edits and docs-only edits. |
-| [Separate test suites](../samples/gradle-test-suites/README.md) | Gradle `java-test-fixtures`, a separate integration-test source set and resource, transitive production callers, independent unit tests, build edits and docs-only edits. |
+| [Runtime plugins](../samples/runtime-plugins/README.md) | Maven runtime dependency, `ServiceLoader`, provider properties, deleted service registration, parameterized Failsafe tests, independent status code. |
+| [Separate test suites](../samples/gradle-test-suites/README.md) | Gradle `java-test-fixtures`, a separate integration-test source set and resource, transitive production callers, independent unit tests. |
+| [Kotlin shipping](../samples/kotlin-shipping/README.md) | Maven cross-module constants, enum lookup, extension property and a line break that changes a price. |
+| [Kotlin invoices](../samples/kotlin-invoices/README.md) | Gradle inline code, value formatting, sealed discounts and changed assertions. |
 
-[The sample checks](../tests/support/sample_projects.rs) define 14 mutations and
+[The sample checks](../tests/support/sample_projects.rs) define 18 failure-producing mutations and
 compare native full execution with module-level and class-level selection. Their
 oracle declares exact test classes, invocation counts, failures and errors without
 reading selector output to derive expectations. Builds retain failure propagation;
-Gradle uses `--continue` to finish independent tasks. The docs-only cases run after
-populated builds and require zero reports, checking stale-report cleanup too.
+Gradle uses `--continue` to finish independent tasks. After each mode's last failed
+build a docs-only run must clear the reports without rebuilding.
+
+### JVM suite review (2026-12-15)
+
+- The four sample baselines plus three executions per failure give **58 builds**.
+  Previously each sample also built a README edit once and a build description or
+  comment three times, for **74 builds**. These counts exclude model discovery
+  and no-build runs. They measure work removed, not elapsed CI time.
+- [Native POM checks](../tests/native.rs) still compare real effective models.
+  Only the Spring version bump and no-op comment need execution and XML checks;
+  the plugin and two property decisions use `select`. The [21 shared scenarios](../scenarios.json)
+  still cover both tools, including real dependency changes.
+- On Maven 3.9.16 with JDK 22.0.2, two edits to passing examples produced false greens
+  at `d3f8839`. The shipping edit moved `+` to the next line in a local fee calculation.
+  The [listener edit](../tests/records.rs) removed `@Component`, `@Async` and
+  `@EventListener` in a static class-level copy of `projects/records`.
+  With unchanged tests, `--observe` showed `NONE` missing `QuoteTest` and
+  `OrderFlowTest` respectively. Rechecking the same edits retained `QuoteTest`
+  in `SUBSET` and `OrderFlowTest` in `MODULES`, with zero missed failures in both.
+  These are fixture regressions; [TEXT-158](../fixtures/upstream/commons-text-text158/README.md)
+  supplies independent upstream failure evidence in the Maven PR samples job
+  and in the compatibility workflow. Its two failing classes were both retained
+  normally and both missed by the deliberately broken selector.
 
 ```bash
 # Fast graph, committed-fingerprint, and missing-history checks:
@@ -344,16 +385,15 @@ cargo test --locked --test native sample_graphs
 cargo test --locked --test native native_sample_mutations -- --ignored --nocapture
 ```
 
-The existing CI `native_` filter runs the native sample check in each build-tool
-matrix entry. All mutations happen in temporary copies, including workspaces with
-spaces. `IMPACT_MAVEN` and `IMPACT_GRADLE` can override the build executables.
+The CI `samples` jobs run the native sample check for both tools. All mutations
+happen in temporary copies, including workspaces with spaces. `IMPACT_MAVEN` and
+`IMPACT_GRADLE` can override the build executables.
 
-Validated locally on 2026-10-05: all 14 mutations passed with Maven 3.9.16 (JDK 22)
-and Gradle 8.13/9.6.1 (JDK 21). `cargo test --locked` passed 97 tests, with 24 native
-checks ignored by default; the new native check was run explicitly for both tools.
-Formatting and Clippy passed. These changes have not run on GitHub Actions.
+All 18 mutations passed locally on JDK 22.0.2 with Maven 3.9.16 and Gradle 9.6.1.
+The native POM checks, missing-record fallback and upstream regression also passed.
+This review did not measure GitHub Actions wall time.
 
-Runtime tracing, previous class-dependency graphs, and selection-cache invalidation
-remain future capabilities. Add their dedicated coverage when those capabilities are
-implemented; do not count them as current support. `sieve replay --run` supplies the
-real-history dataset: selection modes, time, and missed failures per commit.
+The `gradle-test-suites` check now asserts that changing only `IndependentTest`
+starts one test JVM while the integration task's audit action still runs.
+The [feedback-time investigation](jvm-feedback-time-2026-12-15.md) explains
+why skipping the whole task could hide a failure.
