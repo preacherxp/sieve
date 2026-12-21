@@ -31,35 +31,30 @@ pub fn compare(
     revision: &str,
     executable: &str,
     extra: &[String],
-) -> Result<Change> {
+) -> Result<(Change, setup::Models)> {
     let now = setup::effective_models(workspace, executable, extra)?;
     let worktree = Worktree::add(workspace, revision)?;
     let base = worktree.path.join(prefix).canonicalize()?;
-    let then = setup::effective_models(&base, executable, extra)?;
-    let relocate = |xml: &str| {
+    let mut then = setup::effective_models(&base, executable, extra)?;
+    for (xml, _) in then.values_mut() {
         // Effective models spell out absolute build directories.
-        xml.replace(
+        *xml = xml.replace(
             &base.display().to_string(),
             &workspace.display().to_string(),
-        )
-    };
-    compare_models(
-        &now,
-        &then.into_iter().map(|(m, x)| (m, relocate(&x))).collect(),
-    )
+        );
+    }
+    let change = compare_models(&now, &then)?;
+    Ok((change, now))
 }
 
-fn compare_models(
-    now: &BTreeMap<String, String>,
-    then: &BTreeMap<String, String>,
-) -> Result<Change> {
+fn compare_models(now: &setup::Models, then: &setup::Models) -> Result<Change> {
     if now.keys().ne(then.keys()) {
         return Ok(Change::All("Maven modules were added or removed".into()));
     }
     let mut sections = BTreeMap::new();
-    for (module, xml) in now {
+    for (module, (xml, _)) in now {
         let now = setup::dependency_sections(xml)?;
-        let then = setup::dependency_sections(&then[module])?;
+        let then = setup::dependency_sections(&then[module].0)?;
         if now.rest != then.rest {
             return Ok(Change::All(format!(
                 "the build configuration of {module} changed beyond its dependencies"
@@ -144,10 +139,10 @@ impl Drop for Worktree {
 mod tests {
     use super::*;
 
-    fn models(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn models(entries: &[(&str, &str)]) -> setup::Models {
         entries
             .iter()
-            .map(|(m, x)| (m.to_string(), x.to_string()))
+            .map(|(m, x)| (m.to_string(), (x.to_string(), BTreeMap::new())))
             .collect()
     }
 

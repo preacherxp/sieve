@@ -493,7 +493,7 @@ fn child_path(parent: &str, child: &str) -> Result<String> {
 /// whose model cannot be matched that way is read on its own.
 /// Each module's effective model, by module directory, with its parsed values. Nested
 /// aggregators build nothing themselves; their modules take their place.
-type Models = BTreeMap<String, (String, BTreeMap<String, Vec<String>>)>;
+pub(crate) type Models = BTreeMap<String, (String, BTreeMap<String, Vec<String>>)>;
 
 fn maven_models(workspace: &Path, executable: &str, extra: &[String]) -> Result<Models> {
     let output = effective_pom(workspace, ".", true, executable, extra)?;
@@ -576,13 +576,8 @@ pub(crate) fn effective_models(
     workspace: &Path,
     executable: &str,
     extra: &[String],
-) -> Result<BTreeMap<String, String>> {
-    Ok(
-        maven_models(workspace, executable, &model_args("maven", extra))?
-            .into_iter()
-            .map(|(module, (xml, _))| (module, xml))
-            .collect(),
-    )
+) -> Result<Models> {
+    maven_models(workspace, executable, &model_args("maven", extra))
 }
 
 /// An effective model split for comparing builds, with comments removed (Maven's help plugin
@@ -641,10 +636,9 @@ pub(crate) fn dependency_sections(xml: &str) -> Result<Sections> {
     })
 }
 
-fn maven_graph(workspace: &Path, executable: &str, extra: &[String]) -> Result<Config> {
-    let models = maven_models(workspace, executable, extra)?;
+fn maven_graph(workspace: &Path, models: &Models) -> Result<Config> {
     let mut coordinates = BTreeMap::new();
-    for (module, (_, values)) in &models {
+    for (module, (_, values)) in models {
         if coordinates
             .insert(coordinate(values)?, module.clone())
             .is_some()
@@ -664,7 +658,7 @@ fn maven_graph(workspace: &Path, executable: &str, extra: &[String]) -> Result<C
     }
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shared = BTreeSet::new();
-    for (module, (xml, values)) in &models {
+    for (module, (xml, values)) in models {
         let mut dependencies = BTreeSet::new();
         for (start, end) in element_ranges(xml, &["project", "dependencies", "dependency"])? {
             let dependency = xml_values(&xml[start..end])?;
@@ -770,7 +764,7 @@ fn gradle_graph(workspace: &Path, executable: &str, extra: &[String]) -> Result<
 /// The module graph the build declares now.
 fn graph(workspace: &Path, tool: &str, executable: &str, extra: &[String]) -> Result<Config> {
     if tool == "maven" {
-        maven_graph(workspace, executable, extra)
+        maven_graph(workspace, &maven_models(workspace, executable, extra)?)
     } else {
         gradle_graph(workspace, executable, extra)
     }
@@ -834,13 +828,17 @@ pub fn stale(
     workspace: &Path,
     executable: &str,
     extra: &[String],
+    current: Option<&Models>,
 ) -> Result<Option<String>> {
-    let found = graph(
-        workspace,
-        &config.tool,
-        executable,
-        &model_args(&config.tool, extra),
-    )?;
+    let found = match current {
+        Some(models) => maven_graph(workspace, models)?,
+        None => graph(
+            workspace,
+            &config.tool,
+            executable,
+            &model_args(&config.tool, extra),
+        )?,
+    };
     if found.modules.keys().ne(config.modules.keys()) {
         return Ok(Some("modules were added or removed".into()));
     }
@@ -968,6 +966,7 @@ pub fn init(args: Vec<String>, refresh: bool) -> Result<u8> {
         }
         config.ignore = previous.ignore;
         config.class_level = previous.class_level;
+        config.explicit_construction = previous.explicit_construction;
         config.must_run = previous.must_run;
         config.generated = previous.generated;
         config.records = previous.records;

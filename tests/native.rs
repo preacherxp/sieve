@@ -953,10 +953,10 @@ fn native_pom_edits_select_the_modules_whose_dependencies_changed() {
     let workspace = root.to_str().unwrap();
     let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
     let output = temp.path().join("selection.json");
-    let run = |edited: &str| -> Value {
+    let check = |command: &str, edited: &str| -> Value {
         write(&root, "pom.xml", edited);
         checked(cli(&[
-            "run",
+            command,
             "--workspace",
             workspace,
             "--executable",
@@ -969,10 +969,13 @@ fn native_pom_edits_select_the_modules_whose_dependencies_changed() {
         serde_json::from_slice(&fs::read(&output).unwrap()).unwrap()
     };
     // Only runtime uses Spring: the root's version property reaches its dependency alone.
-    let spring = run(&pom.replace(
-        "<spring.version>6.1.16</spring.version>",
-        "<spring.version>6.1.17</spring.version>",
-    ));
+    let spring = check(
+        "run",
+        &pom.replace(
+            "<spring.version>6.1.16</spring.version>",
+            "<spring.version>6.1.17</spring.version>",
+        ),
+    );
     assert_eq!(spring["mode"], "MODULES", "{spring:#}");
     assert_eq!(spring["modules"], json!(["runtime"]), "{spring:#}");
     assert_eq!(
@@ -981,6 +984,7 @@ fn native_pom_edits_select_the_modules_whose_dependencies_changed() {
         "{spring:#}"
     );
     let executed = reports(&root, "maven")["executed"].clone();
+    assert_eq!(executed.as_array().unwrap().len(), 5, "{executed}");
     assert!(
         executed
             .as_array()
@@ -990,7 +994,10 @@ fn native_pom_edits_select_the_modules_whose_dependencies_changed() {
         "{executed}"
     );
     // The Kotlin version is also the Kotlin plugin's: build configuration.
-    let kotlin = run(&pom.replace("<kotlin.version>2.2.21<", "<kotlin.version>2.2.20<"));
+    let kotlin = check(
+        "select",
+        &pom.replace("<kotlin.version>2.2.21<", "<kotlin.version>2.2.20<"),
+    );
     assert_eq!(kotlin["mode"], "ALL", "{kotlin:#}");
     assert!(
         kotlin["reason"]
@@ -1000,24 +1007,34 @@ fn native_pom_edits_select_the_modules_whose_dependencies_changed() {
         "{kotlin:#}"
     );
     // A comment changes no effective model, and nothing builds.
-    let comment = run(&pom.replace("<modules>", "<!-- reviewed --><modules>"));
+    let comment = check(
+        "run",
+        &pom.replace("<modules>", "<!-- reviewed --><modules>"),
+    );
     assert_eq!(comment["mode"], "NONE", "{comment:#}");
+    assert_eq!(reports(&root, "maven")["executed"], json!([]));
     // A version property that reaches no dependency is read by something the models do not
     // show, so every module that inherits it runs.
-    let unused = run(&pom.replace(
-        "<junit.version>",
-        "<node.version>22.15.0</node.version><junit.version>",
-    ));
+    let unused = check(
+        "select",
+        &pom.replace(
+            "<junit.version>",
+            "<node.version>22.15.0</node.version><junit.version>",
+        ),
+    );
     assert_eq!(
         unused["dependencies_changed"],
         json!(["checkout", "pricing", "runtime"]),
         "{unused:#}"
     );
     // Plugins may read any other property: every module that inherits it runs.
-    let property = run(&pom.replace(
-        "<junit.version>",
-        "<surefire.timeout>60</surefire.timeout><junit.version>",
-    ));
+    let property = check(
+        "select",
+        &pom.replace(
+            "<junit.version>",
+            "<surefire.timeout>60</surefire.timeout><junit.version>",
+        ),
+    );
     assert_eq!(property["mode"], "MODULES", "{property:#}");
     assert_eq!(
         property["dependencies_changed"],
@@ -1126,6 +1143,13 @@ fn native_class_level_selection_runs_reaching_test_classes() {
                 &executable,
             ]);
             commit(&root, "Add an uncompilable tool source set");
+        } else {
+            write(
+                &root,
+                "src/site/xdoc/index.xml",
+                "<document>example.StringUtils</document>",
+            );
+            commit(&root, "Mention a production class in the Maven site");
         }
         let integration = if tool == "maven" {
             "integration"
@@ -1218,6 +1242,51 @@ fn native_class_level_selection_runs_reaching_test_classes() {
                 "{tool} {path}"
             );
             git(workspace, &["checkout", "--", path]);
+        }
+        if tool == "maven" {
+            let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
+            let resources = "<testResources><testResource><directory>src/site</directory></testResource></testResources>";
+            write(
+                &root,
+                "pom.xml",
+                pom.replacen("<build>", &format!("<build>{resources}"), 1),
+            );
+            success(&[
+                "refresh",
+                "--workspace",
+                workspace,
+                "--executable",
+                &executable,
+            ]);
+            commit(&root, "Expose the site as test resources");
+            let file = root.join("src/main/java/example/StringUtils.java");
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(
+                &file,
+                text.replace("toUpperCase()", "toUpperCase(java.util.Locale.ROOT)"),
+            )
+            .unwrap();
+            success(&[
+                "run",
+                "--workspace",
+                workspace,
+                "--executable",
+                &executable,
+                "--base",
+                "HEAD",
+                "--output",
+                output.to_str().unwrap(),
+            ]);
+            let selection: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+            assert_eq!(selection["mode"], "MODULES", "{selection}");
+            assert!(
+                selection["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("src/site/xdoc/index.xml"),
+                "{selection}"
+            );
+            fs::write(file, text).unwrap();
         }
         // A behavior change fails the selected tests, and the failure propagates.
         let file = root.join("src/main/java/example/Calculator.java");

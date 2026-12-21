@@ -63,10 +63,14 @@ gradle.beforeProject { p ->
             task.doFirst { Test test ->
                 def lines = selection.readLines()
                 if (!observe && lines[0] == 'exclude') {
+                    // Empty candidate sets avoid a worker without skipping the project's task actions.
+                    def files = new HashSet<String>()
                     lines.drop(1).each { cls ->
+                        files.add(cls.replace('.', '/') + '.class')
                         test.filter.excludeTestsMatching(cls)
                         test.filter.excludeTestsMatching(cls + '$*')
                     }
+                    test.exclude { entry -> !entry.directory && files.contains(entry.relativePath.pathString) }
                     test.filter.failOnNoMatchingTests = false
                 }
             }

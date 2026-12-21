@@ -1383,6 +1383,7 @@ fn wiring(then: &Snapshot, now: &Snapshot, current: &Current, workspace: &Path) 
         &current.classes,
         classes::Changes::Classes(&changed),
         workspace,
+        None,
     ) {
         Ok(classes::Impact::Tests { selected, .. }) => {
             for test in selected {
@@ -2020,11 +2021,17 @@ fn statically_unreached(
     // A single module needs no graph fingerprint: build inputs changed since the base select
     // everything anyway.
     let config = Config::read(workspace)?;
-    let (changed, prefix, _) = crate::changed_paths(workspace, base)?;
+    let (changed, prefix, merge_base) = crate::changed_paths(workspace, base)?;
     let selection = config.select(changed, &prefix);
     Ok(match selection.mode {
         "NONE" => Some(current.tests()),
         "MODULES" if !selection.sources.iter().any(|p| config.generated_input(p)) => {
+            if crate::cosmetic::compare(workspace, &merge_base, &selection.sources)
+                .annotation_fallback
+                .is_some()
+            {
+                return Ok(None);
+            }
             match classes::affected(&current.classes, &selection.sources, workspace)? {
                 classes::Impact::Tests { unselected, .. } => Some(unselected),
                 classes::Impact::Fallback(_) => None,

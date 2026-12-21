@@ -8,6 +8,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +91,7 @@ public final class Select implements MojoExecutionListener {
             List<String> command = new ArrayList<>(Arrays.asList(
                     sieve, "classes", "--request", request, "--module", dir, "--suite", suite));
             if (repeated) command.add("--repeat");
+            if (siteOutsideResources(new File(dir), project, mojo)) command.add("--site-outside-resources");
             if (receipt) try {
                 command.addAll(Arrays.asList("--classpath", inputs(request, suite, project, mojo).getAbsolutePath()));
             } catch (Exception | LinkageError error) {
@@ -110,6 +112,43 @@ public final class Select implements MojoExecutionListener {
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             return "";
+        }
+    }
+
+    /** Only omit Maven site documents when the effective build keeps them off the classpath. */
+    private static boolean siteOutsideResources(File dir, Object project, Object mojo) {
+        try {
+            List<Path> docs = new ArrayList<>();
+            for (String name : Arrays.asList("src/site", "src/changes", "src/main/javadoc", "src/main/java")) {
+                File root = new File(dir, name);
+                if (root.exists()) docs.add(root.getCanonicalFile().toPath());
+            }
+            if (docs.isEmpty()) return false;
+            Object[] extra = (Object[]) invoke(mojo, "getAdditionalClasspathElements");
+            if (extra != null && extra.length > 0) return false;
+            for (String method : Arrays.asList("getResources", "getTestResources")) {
+                for (Object resource : (Iterable<?>) invoke(project, method)) {
+                    File root = new File((String) invoke(resource, "getDirectory"));
+                    if (!root.isAbsolute()) return false;
+                    Path base = root.getCanonicalFile().toPath();
+                    for (Path path : docs) {
+                        if (!path.startsWith(base) && !base.startsWith(path)) continue;
+                        List<?> includes = (List<?>) invoke(resource, "getIncludes");
+                        if (includes.isEmpty()) return false;
+                        for (Object include : includes) {
+                            // Literal files in a parent directory and properties-only copies
+                            // cannot bring the site's XML or Javadoc HTML onto the classpath.
+                            String pattern = include.toString();
+                            if (path.startsWith(base) && !path.equals(base)
+                                    && pattern.matches("[A-Za-z0-9_-]+(\\.[A-Za-z0-9]+)*")) continue;
+                            if (!"**/*.properties".equals(pattern)) return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (Exception | LinkageError unknown) {
+            return false;
         }
     }
 
@@ -198,7 +237,7 @@ public final class Select implements MojoExecutionListener {
                 return field.get(object);
             } catch (NoSuchFieldException ignored) {}
         }
-        throw new NoSuchFieldException(name);
+        throw new NoSuchFieldException(object.getClass().getName() + "." + name);
     }
 
     private static Field field(Class<?> type, String name) throws NoSuchFieldException {
@@ -209,7 +248,7 @@ public final class Select implements MojoExecutionListener {
                 // Declared further up.
             }
         }
-        throw new NoSuchFieldException(name);
+        throw new NoSuchFieldException(type.getName() + "." + name);
     }
 
     /** Whether the file at {@code list}, one module directory per line, names {@code dir}. */
@@ -226,7 +265,13 @@ public final class Select implements MojoExecutionListener {
     /** Preserve the mojo's effective native exclusions, including its conditional defaults. */
     private static File merged(Object mojo, File excludes) throws Exception {
         List<String> lines = new ArrayList<>();
-        for (Object nativeExclude : (Iterable<?>) invoke(mojo, "getExcludedScanList")) {
+        Object nativeExcludes;
+        try {
+            nativeExcludes = invoke(mojo, "getExcludedScanList");
+        } catch (NoSuchMethodException olderSurefire) {
+            nativeExcludes = invoke(mojo, "getExcludeList");
+        }
+        for (Object nativeExclude : (Iterable<?>) nativeExcludes) {
             lines.add(nativeExclude.toString());
         }
         lines.addAll(Files.readAllLines(excludes.toPath(), StandardCharsets.UTF_8));

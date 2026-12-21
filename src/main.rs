@@ -47,6 +47,9 @@ struct Config {
     /// classes whose bytecode reaches a changed class.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     class_level: bool,
+    /// Internal Java implementations are instantiated explicitly in project bytecode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_construction: bool,
     /// Globs for build inputs, such as OpenAPI specifications, that reach tests only
     /// through the sources generated from them. Class-level selection compares those
     /// sources with the ones generated at the comparison base (Maven only).
@@ -178,6 +181,9 @@ impl Config {
     }
 
     fn validate(&self, workspace: &Path) -> Result<()> {
+        if self.explicit_construction && !self.class_level {
+            return Err("explicit_construction requires class_level".into());
+        }
         if js::is_js(&self.tool) {
             if self.modules.len() != 1 || self.modules.get(".").is_none_or(|d| !d.is_empty()) {
                 return Err("jest/vitest projects support only the single module \".\"".into());
@@ -540,11 +546,18 @@ impl Selection {
         &mut self,
         classes: &[classes::Class],
         workspace: &Path,
-        maven: bool,
+        config: &Config,
+        site_module: Option<&Path>,
     ) -> Result<BTreeSet<String>> {
         Ok(
-            match classes::affected_with(classes, &self.sources, &self.stable_constants, workspace)?
-            {
+            match classes::affected_with(
+                classes,
+                &self.sources,
+                &self.stable_constants,
+                workspace,
+                site_module,
+                config.explicit_construction,
+            )? {
                 classes::Impact::Fallback(reason) => {
                     self.reason = format!("Class-level selection unavailable: {reason}");
                     BTreeSet::new()
@@ -554,7 +567,7 @@ impl Selection {
                     unselected,
                     mut reasons,
                 } => {
-                    if maven {
+                    if config.tool == "maven" {
                         // `-am` also compiles the tests of upstream modules, which stay skipped.
                         selected.retain(|test| {
                             let class = format!("{}.class", test.replace('.', "/"));
@@ -598,10 +611,10 @@ fn narrow_poms(
     merge_base: &str,
     executable: &str,
     extra: &[String],
-) -> Selection {
+) -> (Selection, Option<setup::Models>) {
     let mut selection = selection;
     match pomdiff::compare(workspace, prefix, merge_base, executable, extra) {
-        Ok(pomdiff::Change::Modules(modules)) => {
+        Ok((pomdiff::Change::Modules(modules), models)) => {
             let list = modules.iter().cloned().collect::<Vec<_>>().join(", ");
             let mut narrowed =
                 config.select_with(selection.changed.clone(), prefix, poms, &modules);
@@ -614,18 +627,18 @@ fn narrow_poms(
                 ),
             };
             narrowed.dependencies_changed = modules;
-            narrowed
+            (narrowed, Some(models))
         }
-        Ok(pomdiff::Change::All(why)) => {
+        Ok((pomdiff::Change::All(why), _)) => {
             selection.reason = format!("{}: {why}", selection.reason);
-            selection
+            (selection, None)
         }
         Err(error) => {
             selection.reason = format!(
                 "{}; effective Maven models could not be compared: {error}",
                 selection.reason
             );
-            selection
+            (selection, None)
         }
     }
 }
@@ -848,7 +861,7 @@ fn refine_policy(
     config: &Config,
     classes: &[classes::Class],
     workspace: &Path,
-    maven: bool,
+    site_module: Option<&Path>,
     preserve: Option<&BTreeSet<String>>,
     dirs: &[(PathBuf, bool)],
 ) -> Result<BTreeSet<String>> {
@@ -884,7 +897,7 @@ fn refine_policy(
         };
         unselected
     } else {
-        selection.refine(classes, workspace, maven)?
+        selection.refine(classes, workspace, config, site_module)?
     };
     if selection.mode != "MODULES" {
         for class in classes.iter().filter(|c| c.test && !c.annotation) {
@@ -1000,6 +1013,34 @@ fn module_mode() -> String {
 }
 
 impl ClassRequest {
+    /// Narrows a module selection to test classes; analysis problems keep the modules.
+    fn refine_classes(
+        &self,
+        selection: &mut Selection,
+        config: &Config,
+        dirs: Result<Vec<(PathBuf, bool)>>,
+        site: Option<&Path>,
+    ) -> BTreeSet<String> {
+        if selection.mode != "MODULES" {
+            return BTreeSet::new();
+        }
+        dirs.and_then(|dirs| {
+            refine_policy(
+                selection,
+                config,
+                &classes::load(&dirs)?,
+                &self.workspace,
+                site,
+                self.preserve_modules.as_ref(),
+                &dirs,
+            )
+        })
+        .unwrap_or_else(|error| {
+            selection.reason = format!("Class-level selection unavailable: {error}");
+            BTreeSet::new()
+        })
+    }
+
     fn selection(&self, config: &Config) -> Selection {
         let mut selection = config.all(self.reason.clone());
         selection.mode = match self.mode.as_str() {
@@ -1084,8 +1125,13 @@ fn merge_refined(
 fn classes_command(args: Vec<String>) -> Result<u8> {
     let (mut file, mut module, mut suite, mut classpath) = (None, None, None, None);
     let mut repeated = false;
+    let mut site_outside_resources = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if arg == "--site-outside-resources" {
+            site_outside_resources = true;
+            continue;
+        }
         if arg == "--repeat" {
             repeated = true;
             continue;
@@ -1112,6 +1158,7 @@ fn classes_command(args: Vec<String>) -> Result<u8> {
             suite.as_deref().unwrap_or("unit"),
             classpath.as_deref().map(Path::new),
             repeated,
+            site_outside_resources,
         ),
         None => gradle_classes(&config, &request),
     }
@@ -1199,27 +1246,8 @@ fn receipt_must_run(config: &Config, test: &str, test_dirs: &[PathBuf]) -> bool 
 fn gradle_classes(config: &Config, request: &ClassRequest) -> Result<u8> {
     let mut selection = request.selection(config);
     let listing = request.dir.join("classes.json");
-    let unselected = if selection.mode == "MODULES" {
-        class_dirs(config, &request.workspace, &listing)
-            .and_then(|dirs| {
-                let classes = classes::load(&dirs)?;
-                refine_policy(
-                    &mut selection,
-                    config,
-                    &classes,
-                    &request.workspace,
-                    false,
-                    request.preserve_modules.as_ref(),
-                    &dirs,
-                )
-            })
-            .unwrap_or_else(|error| {
-                selection.reason = format!("Class-level selection unavailable: {error}");
-                BTreeSet::new()
-            })
-    } else {
-        BTreeSet::new()
-    };
+    let dirs = class_dirs(config, &request.workspace, &listing);
+    let unselected = request.refine_classes(&mut selection, config, dirs, None);
     #[derive(Deserialize)]
     struct Suites {
         #[serde(default)]
@@ -1267,6 +1295,7 @@ fn maven_classes(
     suite: &str,
     classpath: Option<&Path>,
     repeated: bool,
+    site_outside_resources: bool,
 ) -> Result<u8> {
     if !matches!(suite, "unit" | "integration") {
         return Err("Unknown Maven test suite".into());
@@ -1311,26 +1340,12 @@ fn maven_classes(
             ]
         })
         .collect();
-    let unselected = if selection.mode == "MODULES" {
-        classes::load(&dirs)
-            .and_then(|classes| {
-                refine_policy(
-                    &mut selection,
-                    config,
-                    &classes,
-                    &request.workspace,
-                    true,
-                    request.preserve_modules.as_ref(),
-                    &dirs,
-                )
-            })
-            .unwrap_or_else(|error| {
-                selection.reason = format!("Class-level selection unavailable: {error}");
-                BTreeSet::new()
-            })
-    } else {
-        BTreeSet::new()
-    };
+    let unselected = request.refine_classes(
+        &mut selection,
+        config,
+        Ok(dirs),
+        site_outside_resources.then_some(relative),
+    );
     let tests = request.workspace.join(&module).join("target/test-classes");
     let mut unselected: BTreeSet<String> = unselected
         .into_iter()
@@ -1586,11 +1601,11 @@ fn main_result() -> Result<u8> {
         Some(base) => match changed_paths(&workspace, &base) {
             Ok((changed, prefix, merge_base)) => {
                 match fingerprint::build_inputs_with_logic(&workspace, &config.build_logic) {
-                    Ok(current) if config.build_fingerprint.as_ref() == Some(&current) => {
+                    Ok(current) if config.build_fingerprint.is_some() => {
                         let poms = config.pom_inputs(&changed, &prefix);
-                        let mut selection = config.select(changed, &prefix);
-                        if let Some(poms) = poms {
-                            selection = narrow_poms(
+                        let selection = config.select(changed, &prefix);
+                        let (mut selection, models) = if let Some(poms) = poms {
+                            narrow_poms(
                                 &config,
                                 selection,
                                 &poms,
@@ -1599,38 +1614,30 @@ fn main_result() -> Result<u8> {
                                 &merge_base,
                                 &executable,
                                 &extra,
-                            );
-                        }
-                        comparison = Some((prefix, merge_base));
-                        selection
-                    }
-                    // Build files changed since the last refresh. Only a module selection follows
-                    // the graph, so it is checked against the graph the build declares now.
-                    Ok(_) if config.build_fingerprint.is_some() => {
-                        let poms = config.pom_inputs(&changed, &prefix);
-                        let mut selection = config.select(changed, &prefix);
-                        if let Some(poms) = poms {
-                            selection = narrow_poms(
-                                &config,
-                                selection,
-                                &poms,
-                                &workspace,
-                                &prefix,
-                                &merge_base,
-                                &executable,
-                                &extra,
-                            );
-                        }
-                        if selection.mode == "MODULES" {
-                            let fallback = match setup::stale(&config, &workspace, &executable, &extra) {
-                            Ok(None) => {
-                                eprintln!("sieve: impact.json is out of date, but the build's module graph still matches it; run sieve refresh and commit impact.json");
-                                selection.reason += "; impact.json is out of date but matches the build's module graph (run sieve refresh)";
-                                None
-                            }
-                            Ok(Some(change)) => Some(format!("The module graph changed since impact.json was written: {change}; run sieve refresh and review impact.json")),
-                            Err(error) => Some(format!("Build inputs changed and the module graph cannot be checked ({error}); run sieve refresh and review impact.json")),
+                            )
+                        } else {
+                            (selection, None)
                         };
+                        // Only a module selection relies on the graph. Reuse this run's POMs.
+                        if selection.mode == "MODULES"
+                            && config.build_fingerprint.as_ref() != Some(&current)
+                        {
+                            let stale = setup::stale(
+                                &config,
+                                &workspace,
+                                &executable,
+                                &extra,
+                                models.as_ref(),
+                            );
+                            let fallback = match stale {
+                                Ok(None) => {
+                                    eprintln!("sieve: impact.json is out of date, but the build's module graph still matches it; run sieve refresh and commit impact.json");
+                                    selection.reason += "; impact.json is out of date but matches the build's module graph (run sieve refresh)";
+                                    None
+                                }
+                                Ok(Some(change)) => Some(format!("The module graph changed since impact.json was written: {change}; run sieve refresh and review impact.json")),
+                                Err(error) => Some(format!("Build inputs changed and the module graph cannot be checked ({error}); run sieve refresh and review impact.json")),
+                            };
                             if let Some(reason) = fallback {
                                 let changed = std::mem::take(&mut selection.changed);
                                 selection = config.all(reason);
@@ -1664,17 +1671,23 @@ fn main_result() -> Result<u8> {
         selection.changed = changed;
     }
     // Class level follows changed classes: a Javadoc or formatting edit changes none.
-    if config.class_level && selection.mode == "MODULES" {
+    let mut refine_classes = config.class_level;
+    if refine_classes && selection.mode == "MODULES" {
         if let Some((_, merge_base)) = &comparison {
-            let unchanged = cosmetic::unchanged(&workspace, merge_base, &selection.sources);
-            selection.sources.retain(|path| !unchanged.contains(path));
-            selection.unchanged_code = unchanged;
-            selection.stable_constants =
-                cosmetic::stable_constants(&workspace, merge_base, &selection.sources);
+            let changes = cosmetic::compare(&workspace, merge_base, &selection.sources);
+            selection
+                .sources
+                .retain(|path| !changes.unchanged.contains(path));
+            selection.unchanged_code = changes.unchanged;
+            selection.stable_constants = changes.stable_constants;
+            if let Some(reason) = changes.annotation_fallback {
+                refine_classes = false;
+                selection.reason += &format!("; {reason}");
+            }
         }
     }
     // A dependency change can reach any class of its module: class level keeps them all.
-    let preserve_modules = (!config.class_level || !selection.dependencies_changed.is_empty())
+    let preserve_modules = (!refine_classes || !selection.dependencies_changed.is_empty())
         .then(|| selection.modules.clone());
     if !config.must_run.is_empty() && selection.mode != "ALL" {
         selection.modules = config.modules.keys().cloned().collect();
@@ -1778,7 +1791,7 @@ fn main_result() -> Result<u8> {
     let mut filter = None;
     let mut unselected = BTreeSet::new();
     let class_level =
-        (config.class_level || !config.must_run.is_empty()) && selection.mode == "MODULES";
+        (refine_classes || !config.must_run.is_empty()) && selection.mode == "MODULES";
     let hooking = class_level || receipt_requested;
     let proposed_modules = selection.modules.clone();
     // The comparison base generates the sources of changed generated inputs in a worktree.
@@ -1902,7 +1915,7 @@ fn main_result() -> Result<u8> {
                     &config,
                     &classes,
                     &workspace,
-                    true,
+                    None,
                     preserve_modules.as_ref(),
                     &dirs,
                 )
@@ -2204,7 +2217,7 @@ mod tests {
             &config,
             &graph,
             temp.path(),
-            true,
+            None,
             Some(&BTreeSet::from(["app".into()])),
             &dirs,
         )
@@ -2775,7 +2788,9 @@ mod tests {
         // Unselected modules may lie on a path from a test to the change.
         assert_eq!(class_dirs(&config, temp.path(), listing).unwrap().len(), 6);
         // Tests compiled in modules that stay skipped are not reported.
-        let unselected = selection.refine(&graph, temp.path(), true).unwrap();
+        let unselected = selection
+            .refine(&graph, temp.path(), &config, None)
+            .unwrap();
         assert_eq!(selection.mode, "SUBSET");
         assert_eq!(selection.tests, BTreeSet::from(["b.CalcTest".into()]));
         assert_eq!(unselected, BTreeSet::from(["a.OtherTest".into()]));
@@ -2813,7 +2828,9 @@ mod tests {
         // No test in a selected module reaches the class: compile only, still without clean.
         graph[1].refs.clear();
         let mut selection = config.select(changed(), "");
-        selection.refine(&graph, temp.path(), true).unwrap();
+        selection
+            .refine(&graph, temp.path(), &config, None)
+            .unwrap();
         assert_eq!(selection.mode, "NONE");
         assert_eq!(
             selection.modules,
@@ -2830,7 +2847,9 @@ mod tests {
             BTreeSet::from(["core/src/main/java/a/Gone.java".into()]),
             "",
         );
-        selection.refine(&graph, temp.path(), true).unwrap();
+        selection
+            .refine(&graph, temp.path(), &config, None)
+            .unwrap();
         assert_eq!(selection.mode, "MODULES");
         assert!(selection.reason.contains("deleted"), "{}", selection.reason);
         // A single module builds without a reactor restriction.
