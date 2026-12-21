@@ -1149,6 +1149,16 @@ fn native_class_level_selection_runs_reaching_test_classes() {
                 "src/site/xdoc/index.xml",
                 "<document>example.StringUtils</document>",
             );
+            write(
+                &root,
+                "src/site/ja/markdown/index.md",
+                "`example.StringUtils`",
+            );
+            write(
+                &root,
+                "src/conf/pmd-exclude.properties",
+                "example.StringUtils=UnusedPrivateMethod",
+            );
             commit(&root, "Mention a production class in the Maven site");
         }
         let integration = if tool == "maven" {
@@ -1245,7 +1255,11 @@ fn native_class_level_selection_runs_reaching_test_classes() {
         }
         if tool == "maven" {
             let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
-            let resources = "<testResources><testResource><directory>src/site</directory></testResource></testResources>";
+            for resource in [
+                "<directory>src/site</directory>",
+                "<directory>src/conf</directory><includes><include>**/*.properties</include></includes>",
+            ] {
+            let resources = format!("<testResources><testResource>{resource}</testResource></testResources>");
             write(
                 &root,
                 "pom.xml",
@@ -1258,7 +1272,7 @@ fn native_class_level_selection_runs_reaching_test_classes() {
                 "--executable",
                 &executable,
             ]);
-            commit(&root, "Expose the site as test resources");
+            commit(&root, "Expose documentation as test resources");
             let file = root.join("src/main/java/example/StringUtils.java");
             let text = fs::read_to_string(&file).unwrap();
             fs::write(
@@ -1283,10 +1297,11 @@ fn native_class_level_selection_runs_reaching_test_classes() {
                 selection["reason"]
                     .as_str()
                     .unwrap()
-                    .contains("src/site/xdoc/index.xml"),
+                    .contains("names example.StringUtils"),
                 "{selection}"
             );
             fs::write(file, text).unwrap();
+            }
         }
         // A behavior change fails the selected tests, and the failure propagates.
         let file = root.join("src/main/java/example/Calculator.java");
