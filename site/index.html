@@ -542,7 +542,7 @@
         <p class="fine">One machine per measurement, and the benchmark service was written by the same author as the tool. <a href="https://github.com/preacherxp/sieve/blob/master/docs/performance.md">Full data, machines and caveats</a>.</p>
 
         <div class="new" id="new">
-          <h2>New since 0.3.0 <span class="tag">ON MASTER</span></h2>
+          <h2>New in 0.4.0</h2>
           <ul>
             <li class="card"><strong>init edits no POM.</strong><p>The embedded Maven extension skips the tests of the upstream modules <code>-am</code> builds. <code>impact.json</code> is the only file to commit.</p></li>
             <li class="card"><strong>Docs commits start no build.</strong><p>A docs or CI only change used to start Maven or Gradle just to clean, 1 to 3 s each. Now nothing starts.</p></li>
@@ -551,7 +551,7 @@
             <li class="card"><strong>Class files parse on every core.</strong><p>47,000 classes from real jars load in 1.3 s instead of 6.3 s.</p></li>
             <li class="card"><strong>Jest and Vitest.</strong><p><code>sieve init</code> finds the source roots and maps each script to the test files that import it. Config, lockfile and setup file edits still run every test.</p></li>
           </ul>
-          <p class="fine">These are on master and ship in the next release. To use them now, install from source: <code>cargo install --git https://github.com/preacherxp/sieve --locked</code>. The installer and the CI job fetch the latest release, 0.3.0.</p>
+          <p class="fine">The <a href="https://github.com/preacherxp/sieve#new-in-040">README</a> lists the rest, including more accurate replays and two opt-in experiments.</p>
         </div>
       </section>
 
@@ -579,7 +579,7 @@
           <ul>
             <li class="card"><p><strong>Test classes are opt in.</strong> By default you skip modules: TaxRules.java also runs CurrencyLabelTest, because they share pricing. <code>class_level</code> narrows to test classes inside the same build, Kotlin inline functions and constants included. Anything it cannot map runs the whole module.</p></li>
             <li class="card"><p><strong>Unsafe diffs run the full suite.</strong> <code>pom.xml</code>, Gradle build scripts, <code>package.json</code> and lockfiles, <code>impact.json</code>, or a base Git cannot resolve: nothing is skipped. A wrong skip is worse than a slow job.</p></li>
-            <li class="card"><p><strong>Docs are the free case.</strong> <code>README.md</code>, <code>docs/</code>, and any <code>ignore</code> globs in <code>impact.json</code> do not compile or test. On master, no build starts at all.</p></li>
+            <li class="card"><p><strong>Docs are the free case.</strong> <code>README.md</code>, <code>docs/</code>, and any <code>ignore</code> globs in <code>impact.json</code> do not compile or test. No build starts at all.</p></li>
             <li class="card"><p><strong>Setup expects a regular layout.</strong> One package, or modules at any depth whose directories match their place in the build. Other directories, composite builds, Android, and Kotlin Multiplatform are reported, not invented.</p></li>
             <li class="card"><p><strong>Records need one module.</strong> Local mode (<code>--records</code>) records what each test class ran and read, on single-module Maven or Gradle with a Java 17+ test JVM. A dependency bump then reruns only the tests that ran the bumped jar. <code>--ci</code> shares records through the CI cache.</p></li>
             <li class="card"><p><strong>Keep the full suite somewhere.</strong> Selection assumes tests are independent and that the inputs it sees are all there is. Run everything on the default branch, so a missed failure fails at merge, never silently.</p></li>

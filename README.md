@@ -31,9 +31,9 @@ From source:
 cargo install --git https://github.com/preacherxp/sieve --locked
 ```
 
-The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.3.0` to pin a release. The latest release is v0.3.0. Jest and Vitest support, and everything listed in [New since 0.3.0](#new-since-030), is on `master` only until the next release: install from source to use it.
+The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.4.0` to pin a release. See [what is new in 0.4.0](#new-in-040).
 
-To update, run the same command again. To uninstall, delete `~/.local/bin/sieve` (or run `cargo uninstall sieve`) and `impact.json`. If `init` added `skipTests` properties to your POMs (v0.3.0 always does on Maven; `master` only for builds that load their own `maven.ext.class.path`), remove those too.
+To update, run the same command again. To uninstall, delete `~/.local/bin/sieve` (or run `cargo uninstall sieve`) and `impact.json`. If `init` added `skipTests` properties to your POMs (v0.3.0 always did on Maven; later versions only for builds that load their own `maven.ext.class.path`), remove those too.
 
 ## Usage
 
@@ -41,7 +41,7 @@ To update, run the same command again. To uninstall, delete `~/.local/bin/sieve`
 sieve init                              # detects Maven, Gradle, Jest or Vitest, writes impact.json
 ```
 
-`init` writes `impact.json` (module graph or source roots, ignore globs, options) and refuses to overwrite an existing one. On `master` it edits no build file: the embedded Maven extension and a bundled Gradle init script do the work, and only a Maven build that loads its own `maven.ext.class.path` gets skip properties in its POMs. The v0.3.0 release adds per-module `skipTests` properties to every Maven module's POM. Commit `impact.json`, and any POM changes `init` reports. Run `sieve refresh` after build changes; until then, each module selection first checks the graph with the build, and selects everything if the graph changed.
+`init` writes `impact.json` (module graph or source roots, ignore globs, options) and refuses to overwrite an existing one. It edits no build file: the embedded Maven extension and a bundled Gradle init script do the work, and only a Maven build that loads its own `maven.ext.class.path` gets skip properties in its POMs. Commit `impact.json`, and any POM changes `init` reports. Run `sieve refresh` after build changes; until then, each module selection first checks the graph with the build, and selects everything if the graph changed.
 
 Module selection is the default. On a single-module service, a source change still runs every test in that module. To evaluate selection within it, add `"class_level": true` to `impact.json`; [review its limits](docs/reference.md#class-level-selection) and measure before adopting it. For developer-only runtime records, use explicit `sieve run --records` commands; keep `"records": true` out of shared CI configuration.
 
@@ -51,7 +51,7 @@ sieve run --base origin/main --output /tmp/selection.json -- -Pci
 sieve run --full                        # always everything
 ```
 
-Static execution defaults to Maven `clean verify` or Gradle `clean check`, scoped to the selected modules; on `master`, a selection of `NONE` starts no build at all. Use repeated `--task` options to retain your existing native goals and task dependencies, including packaging and report tasks when no tests are selected. Applicable build flags go after `--`.
+Static execution defaults to Maven `clean verify` or Gradle `clean check`, scoped to the selected modules; a selection of `NONE` starts no build at all. Use repeated `--task` options to retain your existing native goals and task dependencies, including packaging and report tasks when no tests are selected. Applicable build flags go after `--`.
 
 ```sh
 sieve run --base origin/main --task check --task integrationTest --task jacocoTestReport
@@ -68,7 +68,9 @@ Keep the existing full-suite check while comparing recent commits in the same JD
 sieve replay --workspace . --commits 20 --run --output /tmp/sieve-replay.json
 ```
 
-The terminal report and `/tmp/sieve-replay.json.md` show measured build wall time, selection modes and full-suite reasons, missed or selected-only failures, and inconclusive comparisons; JSON and build logs remain available for inspection. Savings require usable pairs with matching failure outcomes. Review the report even after a successful exit. A history with no failing full runs provides no evidence of catching real failures; `--run --plant` adds that evidence by planting a bug in each commit's changed main code, and a planted bug the selection misses fails the replay. Keep output outside the workspace or in an ignored directory so it cannot affect selection.
+The terminal report and `/tmp/sieve-replay.json.md` show measured build wall time, selection modes, reasons for full runs, missed or selected-only failures, and inconclusive comparisons. Savings require usable pairs with matching failure outcomes. A JVM reference with no executed tests fails validation.
+
+Review the report even after a successful exit. A history with no failing full runs provides no evidence of catching real failures. For commits whose full suite passed, `--run --plant` can inject a bug into changed main code. Replay fails if the selection misses a planted failure. Keep the JSON and build logs outside the workspace or in an ignored directory so they cannot affect selection.
 
 Use the [pilot checklist](docs/reference.md#pilot-checklist) to compare three teams' setup effort, PR feedback time, and continued use after a month. Local developer evaluation has a [separate guide](docs/local-mode-adoption.md).
 
@@ -82,7 +84,7 @@ Three selection paths share one `Selection` type and one build runner:
 |---|---|---|---|---|
 | Module-level | default | Git diff + declared module graph | modules | multi-module CI |
 | Class-level | `"class_level": true` | bytecode of the compiled revision | test classes | single-module CI, Spring apps |
-| Local mode | `run --records` | what each test executed and read last time | test classes | developer machines |
+| Local mode | `run --records` | what each test executed and read last time | test classes; optionally Jupiter methods | developer machines |
 
 **Module-level** follows the graph in `impact.json` and runs `verify -pl <selected> -am` (Maven, where the embedded extension skips the tests of the upstream modules `-am` adds) or `:<module>:check` (Gradle). A test-only change stays in its module unless another module uses its tests (`shared_tests`, found by `init`).
 
@@ -90,11 +92,13 @@ Three selection paths share one `Selection` type and one build runner:
 
 **Local mode** loads a Java agent into the test JVM. It records every project method and workspace file each test class touched, and on the next run drops classes whose records are unchanged. Spring wiring and `application.yml` keys are compared per member and per key, and a dependency bump reruns only the tests that ran code of the bumped jar, so most edits rerun only the tests that executed them.
 
+For independent JUnit Jupiter tests, try `sieve run --records --with test-methods` before and after a production edit. After a passing run, Sieve can skip individual methods inside a selected class. [Eligibility and fallbacks](docs/reference.md#individual-test-methods).
+
 ![Local mode: sieve run --records starts the build, the agent asks sieve decide which test classes to drop and writes sieve record](assets/local-mode.svg)
 
 ## JavaScript and TypeScript
 
-On `master`, `sieve init` on a project with no Maven or Gradle build finds its Jest or Vitest configuration and source roots (`--tool jest` or `--tool vitest` picks one). An edited script selects the test files that import it, directly or not. A script that a runner-loaded file imports (setup files, global setup, environments, transforms), and anything outside the source roots, such as `package.json`, lockfiles, `tsconfig.json` or the runner configuration, selects every test. `run` executes `jest --runTestsByPath FILES` or `vitest run FILES`. Local mode, class level, observation, receipts and `--task` are for Maven and Gradle only. See [the reference](docs/reference.md#javascript-and-typescript-jest-vitest).
+`sieve init` on a project with no Maven or Gradle build finds its Jest or Vitest configuration and source roots (`--tool jest` or `--tool vitest` picks one). An edited script selects the test files that import it, directly or not. A script that a runner-loaded file imports (setup files, global setup, environments, transforms), and anything outside the source roots, such as `package.json`, lockfiles, `tsconfig.json` or the runner configuration, selects every test. `run` executes `jest --runTestsByPath FILES` or `vitest run FILES`. Local mode, class level, observation, receipts and `--task` are for Maven and Gradle only. See [the reference](docs/reference.md#javascript-and-typescript-jest-vitest).
 
 ## Measured
 
@@ -112,9 +116,7 @@ Class-level selection picks test classes inside the build that runs them, betwee
 
 Full data, machines, and caveats: [docs/performance.md](docs/performance.md).
 
-## New since 0.3.0
-
-On `master`, not yet released:
+## New in 0.4.0
 
 - **`init` edits no POM.** The embedded Maven extension skips the tests of the upstream modules `-am` builds, so `impact.json` is the only file to commit.
 - **No build for `NONE`.** A docs or CI only change no longer starts Maven or Gradle just to clean, which cost 1 to 3 s per commit.
@@ -123,6 +125,10 @@ On `master`, not yet released:
 - **Faster class-level analysis.** Class files are parsed on every core: 47,000 classes from real jars in 1.3 s instead of 6.3 s.
 - **Fewer context-test reruns.** A helper that only calls a framework API is no longer treated as a DI component.
 - **Planted bugs in every replay.** `replay --run --plant` now works for module and class-level selection, not just local-mode walks.
+- **Replay you can trust.** Replay makes the same decision as `run`, compares failing cases instead of classes, and rejects empty references and tests that pass only on retry.
+- **Less build overhead.** A POM edit reads the current Maven model once, and Gradle starts no test JVM for a suite whose classes are all excluded.
+- **Safer class level.** A source that loses an annotation keeps its module's tests, a moved Kotlin line break counts as a change, and JUnit 3 suites that add child suites run whole.
+- **Opt-in experiments.** [`--with test-methods`](docs/reference.md#individual-test-methods) skips individual Jupiter methods in local mode; [`explicit_construction`](docs/reference.md#class-level-selection) narrows class-level selection. Both are off by default; measure them on your suite first.
 - **Jest and Vitest.** See [JavaScript and TypeScript](#javascript-and-typescript).
 - **Local-mode safety.** Tests that scan classes (ArchUnit, ClassGraph, Spring's scanner) always run, and jars that change without a build edit, such as a republished SNAPSHOT, rerun the tests that used them.
 
