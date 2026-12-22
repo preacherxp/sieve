@@ -21,23 +21,36 @@ public final class Probe {
 
     private record Slot(Thread thread, Bucket owner) {}
 
-    /** Copies of {@link #OWNER}, several times faster to read. Only a thread writes its own. */
+    /**
+     * Copies of {@link #OWNER}, faster to read. Only a thread writes its own, and only while it
+     * has an owner: a table that kept other threads would keep their class loaders too.
+     */
     private static final Slot[] SLOTS = new Slot[1024];
 
     public static Bucket owner() {
         Thread thread = Thread.currentThread();
         int at = System.identityHashCode(thread) & SLOTS.length - 1;
         Slot slot = SLOTS[at];
-        if (slot == null || slot.thread != thread) {
-            SLOTS[at] = slot = new Slot(thread, OWNER.get());
+        if (slot != null && slot.thread == thread) {
+            return slot.owner;
         }
-        return slot.owner;
+        Bucket owner = OWNER.get();
+        if (owner != null) {
+            SLOTS[at] = new Slot(thread, owner);
+        }
+        return owner;
     }
 
     public static void own(Bucket bucket) {
         OWNER.set(bucket);
         Thread thread = Thread.currentThread();
-        SLOTS[System.identityHashCode(thread) & SLOTS.length - 1] = new Slot(thread, bucket);
+        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        Slot slot = SLOTS[at];
+        if (bucket != null) {
+            SLOTS[at] = new Slot(thread, bucket);
+        } else if (slot != null && slot.thread == thread) {
+            SLOTS[at] = null;
+        }
     }
 
     /** Fork/join tasks report themselves, so that a waiting thread's help is not its own work. */

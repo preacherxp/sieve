@@ -828,6 +828,14 @@ class {name} {{
         int actual = java.util.concurrent.CompletableFuture.supplyAsync(Service::{method}).join();
         org.junit.jupiter.api.Assertions.assertEquals({value}, actual);
         org.junit.jupiter.api.Assertions.assertEquals({value}, Service.{own});
+        // Observing a thread must not keep it, and with it its class loader, alive.
+        Thread worker = new Thread(Service::{method});
+        var reachable = new java.lang.ref.WeakReference<>(worker);
+        worker.start();
+        worker.join();
+        worker = null;
+        for (int i = 0; i < 50 && reachable.get() != null; i++) {{ System.gc(); Thread.sleep(20); }}
+        org.junit.jupiter.api.Assertions.assertNull(reachable.get());
         Rendezvous.meet();
     }}
 }}
