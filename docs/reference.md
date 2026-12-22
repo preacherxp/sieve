@@ -10,7 +10,7 @@ local mode is Java.
 Selection is conservative and builds only the selected modules and what they depend on.
 Setup uses module selection by default; projects can opt into class-level selection
 from compiled bytecode after measuring their test costs.
-Single-module Maven or Gradle projects can also opt into local mode, which keeps
+Maven and Gradle projects can also opt into local mode, which keeps
 per-test runtime records and skips tests whose records show no change (see
 [Local mode](#local-mode-test-records)). Build configuration changes or uncertain Git
 history trigger the full suite.
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/preacherxp/sieve/master/install.sh 
 ```
 
 It installs to `~/.local/bin` (override with `SIEVE_INSTALL_DIR`) and verifies the
-release checksum. Set `SIEVE_VERSION=v0.5.0` to pin a release; `sieve --version` prints
+release checksum. Set `SIEVE_VERSION=v0.6.0` to pin a release; `sieve --version` prints
 the installed one. Releases are built by `.github/workflows/release.yml` when a `v*` tag
 matching the version in `Cargo.toml` is pushed.
 
@@ -138,11 +138,12 @@ Temurin 22.0.2 and Maven 3.9.16; the compatibility workflow runs them on JDK 21.
 | Spock 2.4 with Groovy 4 | 3.6.0 | Verified | Active; irrelevant edit skips both classes |
 | Kotest 6.0.4 with Kotlin 2.2.21 | 3.6.0 | Verified | Active; irrelevant edit skips both classes |
 | TestNG 7.11.0 through JUnit Platform | 3.6.0 | Verified | Active; irrelevant edit skips both classes |
-| TestNG 7.11.0 through its legacy provider | 3.5.2 | Verified | Inactive; native tests always run and the diagnostic explains why |
+| TestNG 7.11.0 through its own provider | 3.5.2 | Verified | Active; irrelevant edit skips both classes |
 
 These are focused Maven checks, not a claim covering every engine extension or build-tool
 combination. Surefire 3.6 executes TestNG through JUnit Platform
 ([upstream documentation](https://maven.apache.org/surefire/maven-surefire-plugin/examples/testng.html)).
+JUnit 4 without the platform has its own fixture, `projects/junit4`, on Maven and Gradle.
 When native reports contain test classes for which Sieve received no execution-listener
 events, Sieve reports those classes as executed and disables its no-build shortcut. This
 also covers unsupported test JVMs and providers without silently treating them as recorded.
@@ -529,7 +530,7 @@ opt-in class selection against native full and module-selected runs.
 
 ## Local mode: test records
 
-For developers on a single-module Maven or Gradle project whose test JVM runs Java 17+, local mode
+For developers on a Maven or Gradle project whose test JVM runs Java 17+, local mode
 replaces static selection with evidence from earlier runs. It pays off most for Spring
 context tests: framework dispatch (Kafka listeners, HTTP handlers) leaves no bytecode edge
 from a test to the code it runs, so static analysis runs all of them for any component
@@ -539,8 +540,8 @@ edit. Opt in explicitly, then run from the project directory before and after ev
 sieve run --records  # first time: every test runs and leaves a record; then only what edits affect
 ```
 
-`--records` enables local mode with or without `impact.json`; without one it uses
-defaults and treats OpenAPI specifications (`<inputSpec>`) as generated inputs.
+`--records` enables local mode with or without `impact.json`; without one it takes the
+project for a single module and treats OpenAPI specifications (`<inputSpec>`) as generated inputs.
 `"records": true` in `impact.json` also enables it for subsequent `run` commands,
 including `--base` and `--full`. Keep that setting out of shared CI configuration:
 use explicit `--records` on developer machines, and module or class selection in CI.
@@ -589,8 +590,9 @@ Gradle's own `--tests` filter always runs the named tests, through the `test` ta
 no task is named.
 
 The embedded agent reaches every test JVM through `JDK_JAVA_OPTIONS`, so POM `argLine`
-settings (including JaCoCo's) are kept; the agent ignores Maven's own JVM. At JUnit
-Platform discovery it asks `sieve decide` which test classes to drop, and after the run
+settings (including JaCoCo's) are kept; the agent ignores Maven's own JVM. When the test
+framework receives its classes (JUnit Platform discovery, or Surefire and Gradle handing
+them to JUnit 4 or TestNG), it asks `sieve decide` which test classes to drop, and after the run
 it hands `sieve record` what each top-level test class executed: every project method,
 whether loaded from the build's output directories or from a jar the build packaged in the
 workspace (Failsafe tests the packaged jar), and every workspace file it opened, looked up, or listed through the JDK's file APIs
@@ -688,18 +690,58 @@ Without a passing record, a test class runs. After a passing wrapper run under t
 invocation, `--base` can use class-level analysis to drop unrecorded tests that reach
 no change since that base, which is assumed green. New or changed invocations run them.
 Tests that failed run until they pass. Explicitly requested tests (`-Dtest`,
-`-Dit.test`, Gradle's `--tests`) always run. Concurrent classes connected through
-overlapping execution share method, file and Spring-context evidence. A relevant change
-therefore reruns the whole connected group; separate groups can still be skipped. Cached
-contexts carry shared startup evidence to later users. Test execution is not serialized.
-A failed probe, uninstrumented project or changed class files retains conservative fallback. A class that failed in the build reports, or
+`-Dit.test`, Gradle's `--tests`) always run. A failed probe, uninstrumented project or changed class files retains conservative fallback. A class that failed in the build reports, or
 ran without the agent reporting it in a failed build, counts as failed, and a build whose
-test failures were ignored does not count as passing. `--output` gives a reason for
+test failures were ignored does not count as passing. A class with an aborted test, one
+whose assumption did not hold, counts as failed too. `--output` gives a reason for
 every test class, and lists dropped ones under `skipped`; build reports omit them.
+
+### Multi-module builds
+
+Run `sieve init` first: local mode takes the modules and their dependencies from
+`impact.json`. Records belong to a module and a test class, so two modules may have a test
+class of the same name. The selection lists such classes as `module:package.Class`, and
+those of the root module without a prefix.
+
+A test JVM sees the classes of its own module and of the modules `impact.json` says it
+depends on, so an edit in a library reruns the tests of every module that ran the edited
+code. A test that runs a class of any other module leaves no record and asks for
+`sieve refresh`. The jars that the build packs from these modules count by their other
+entries: the classes in them are compared one by one, and build timestamps are ignored.
+
+After a run that compiled everything, a module that no change since can reach starts no
+test JVM. The reason tells how many: `no test JVM for 3 of 5 modules, which no change
+reaches`. A changed build file, resource or dependency graph starts them all.
+
+### JUnit 4 and TestNG
+
+JUnit 4 and TestNG classes have records with or without the JUnit Platform: under
+Surefire's `junit4`, `junit47` and `testng` providers and Gradle's `useJUnit()` and
+`useTestNG()`. TestNG needs 6.9.10 or newer; older versions run every test. TestNG classes
+with suite-, test- or group-wide setup, or a `@Factory`, always run, because other classes
+depend on them. So do all TestNG classes of a module where one uses `dependsOnGroups`.
+
+### Tests that run in parallel
+
+Test execution is never serialized. While JUnit Jupiter classes overlap, what a thread does
+as it runs a test counts for that test's class. Work on any other thread, such as a pool, a
+parallel stream or an HTTP server, counts for every class of the overlapping group, as
+nothing tells whose work it is; that includes fork/join tasks, which any waiting thread may
+run. The whole group shares all evidence when
+
+- a Spring context starts or serves tests in it;
+- a thread runs one class's tests during another's: tests that launch tests, and JUnit's
+  worker thread pool;
+- the threads carry no class: TestNG, JUnit 4 with `parallel` set to methods, and Vintage.
+
+A relevant change then reruns the whole group; separate groups can still be skipped. A
+suite shares evidence with the classes it runs, and a base class with the subclasses that
+inherit its `@Nested` tests.
+A thread that runs a test is assumed not to do another test's work outside fork/join.
 
 ### Individual test methods
 
-On single-module Maven or Gradle projects, opt in on **both** the passing run and
+On Maven or Gradle projects, opt in on **both** the passing run and
 subsequent edits:
 
 ```sh
@@ -751,14 +793,14 @@ jar contents are fingerprinted, so replacing a jar at the same path invalidates 
 and the no-build shortcut. JVMs
 older than Java 17 (back to Java 8) load the agent but keep it inactive, so every test
 runs; so do class files newer than the vendored ASM can read. Surefire
-with `useSystemClassLoader=false` is not supported. Multi-module projects and consumer
-CI use module- or class-level selection. Plain Gradle runs without Sieve get no records.
+with `useSystemClassLoader=false` is not supported. Consumer CI uses module- or
+class-level selection. Plain Gradle runs without Sieve get no records.
 
 Inactive diagnostics distinguish explicit native test requests, missing discovery
 decisions, and classes that appear in native XML without execution-listener events.
 Unobserved executions disable the no-build shortcut; they are never treated as trusted
 records. Inspect `.sieve/agent.log` and native build output for provider/JVM startup
-errors. Supported record collection needs Java 17+ and JUnit Platform lifecycle hooks.
+errors. Record collection needs Java 17+ and JUnit or TestNG.
 
 The agent is Java (`agent/`), compiled by `build.rs` for Java 17 against small API stubs,
 with a vendored and relocated copy of ASM (`agent/asm`, BSD-3-Clause), and embedded in the
@@ -855,7 +897,7 @@ output forward (Sieve cleans only on its own triggers). Each commit runs `sieve 
 PARENT` and then a native full build as the reference, and optionally a planted bug in the
 commit's changed code. The report lists feedback time, phases, `clean` runs, and missed
 failures per commit and in total; any missed failure exits with 1. The walk switches local
-mode on for any single-module Maven or Gradle project, and leaves the workspace untouched.
+mode on for any Maven or Gradle project, and leaves the workspace untouched.
 
 ### Records in CI
 
@@ -893,7 +935,7 @@ The repository runs these checks on pushes, pull requests, and manual runs:
    configuration-cache checks; a samples job per tool runs the native sample mutations.
    On pull requests the Maven samples job also checks the pinned Apache Commons Text
    regression against both the ordinary and deliberately broken selectors.
-   The local-mode record checks run in three shards (`scripts/ci-records-shard.sh`).
+   The local-mode record checks run in four shards (`scripts/ci-records-shard.sh`).
 4. **All tests:** separate Maven and Gradle jobs execute the full suite on the same
    revision, in parallel with the selected stage. Six Testcontainers tests also run on every
    CI event.
@@ -1239,9 +1281,8 @@ builds. Explicit dependency graphs must include runtime/resource dependencies;
 unsupported custom layouts need further adapter work. The deletion fixture also
 edits its consumer, so it is not an isolated proof of previous-graph traversal.
 Class-level analysis is static: see its section for what it cannot see. Local mode
-attributes concurrent test classes conservatively, by sharing evidence across
-overlapping executions; selection caches and per-thread attribution are outside the
-current implementation.
+[shares evidence](#tests-that-run-in-parallel) between overlapping test classes where a
+thread does not tell whose work it does.
 
 Build integration follows the native [Maven Kotlin configuration](https://kotlinlang.org/docs/maven-configure-project.html),
 [Gradle Kotlin/JVM support](https://kotlinlang.org/docs/gradle-configure-project.html),

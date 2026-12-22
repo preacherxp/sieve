@@ -245,7 +245,7 @@ fn record_shards_name_existing_tests() {
     // The remainder shard is what makes the split complete.
     assert!(script.contains("args+=(--skip \"$name\")"));
     let workflow = fs::read_to_string(Path::new(ROOT).join(".github/workflows/ci.yml")).unwrap();
-    assert!(workflow.contains("shard: [walks, selection, rest]"));
+    assert!(workflow.contains("shard: [walks, selection, projects, rest]"));
 }
 
 #[test]

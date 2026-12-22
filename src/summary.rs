@@ -104,13 +104,15 @@ fn compute(
 
 /// Records this build's costs in `dir` when `persist` is set, and summarizes the run. `built`
 /// is false when no build ran, so that reports of an earlier build do not count. `suite`, when
-/// the selection knows every test class, also drops stored costs of deleted classes.
+/// the selection knows every test class, also drops stored costs of deleted classes. With
+/// `by_module`, classes are named as in [`reports::class_costs`].
 #[allow(clippy::too_many_arguments)]
 pub fn finish(
     persist: bool,
     dir: &Path,
     workspace: &Path,
     tool: &str,
+    by_module: bool,
     built: bool,
     skipped: &BTreeSet<String>,
     suite: Option<&BTreeSet<String>>,
@@ -118,7 +120,7 @@ pub fn finish(
     seconds: f64,
 ) -> Result<Summary> {
     let ran = if built {
-        reports::class_costs(workspace, tool)?
+        reports::class_costs(workspace, tool, by_module)?
     } else {
         BTreeMap::new()
     };
@@ -149,6 +151,7 @@ pub fn finish(
         fs::write(&path, serde_json::to_vec_pretty(&store)?)?;
     }
     let concrete = |class: &str| {
+        let class = class.rsplit(':').next().unwrap_or(class);
         let file = format!("{}.class", class.replace('.', "/"));
         test_dirs
             .iter()
@@ -559,6 +562,12 @@ mod tests {
             r#"<testsuite name="a.ListenerTest" time="1,005.5" tests="1" skipped="0"><testcase name="x" classname="a.ListenerTest"/><testcase name="y" classname="Display name"></testcase><testcase name="z" classname="Display name"><skipped/></testcase></testsuite>"#,
         )
         .unwrap();
+        // A TestNG run is one suite, whatever its classes.
+        fs::write(
+            reports.join("TEST-TestSuite.xml"),
+            r#"<testsuite name="TestSuite" time="9" tests="2" skipped="0"><testcase name="x" classname="a.One" time="1.5"/><testcase name="y" classname="a.Two" time="2"/></testsuite>"#,
+        )
+        .unwrap();
         // Gradle writes nested classes to their own reports.
         let gradle = temp.path().join("build/test-results/test");
         fs::create_dir_all(&gradle).unwrap();
@@ -572,7 +581,7 @@ mod tests {
             r#"<testsuite name="a.Outer" time="0.25" tests="1" skipped="0"><testcase name="c" classname="a.Outer"/></testsuite>"#,
         )
         .unwrap();
-        let maven = reports::class_costs(temp.path(), "maven").unwrap();
+        let maven = reports::class_costs(temp.path(), "maven", false).unwrap();
         assert_eq!(
             maven["a.ListenerTest"],
             Cost {
@@ -580,7 +589,9 @@ mod tests {
                 seconds: 1005.5
             }
         );
-        let gradle = reports::class_costs(temp.path(), "gradle").unwrap();
+        assert_eq!(maven["a.One"].seconds, 1.5);
+        assert!(!maven.contains_key("TestSuite"));
+        let gradle = reports::class_costs(temp.path(), "gradle", false).unwrap();
         assert_eq!(
             gradle["a.Outer"],
             Cost {

@@ -52,7 +52,7 @@ public final class Agent {
         }
         // File reads count when they go through the JDK's file APIs, which are already loaded.
         List<Class<?>> jdk = new ArrayList<>(List.of(java.io.File.class, java.io.FileInputStream.class, java.io.RandomAccessFile.class,
-                java.util.zip.ZipFile.class));
+                java.util.zip.ZipFile.class, java.util.concurrent.ForkJoinTask.class));
         for (Class<?> c = FileSystems.getDefault().provider().getClass();
                 c != null && c != java.nio.file.spi.FileSystemProvider.class;
                 c = c.getSuperclass()) {
@@ -64,6 +64,7 @@ public final class Agent {
         }
         ClassFileTransformer transformer = new Transformer(outputs, Path.of(workspace), names);
         State.configure(Path.of(workspace), sieve, options);
+        Probe.hooks = new Runners();
         instrumentation.addTransformer(transformer, true);
         try {
             instrumentation.retransformClasses(jdk.toArray(Class<?>[]::new));

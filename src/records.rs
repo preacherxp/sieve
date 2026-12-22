@@ -98,7 +98,7 @@ struct Raw {
     #[serde(default)]
     started: u64,
     parallel: bool,
-    /// New agents union the evidence of overlapping test classes.
+    /// Agents that tell the evidence of overlapping test classes apart, or share it.
     #[serde(default)]
     parallel_safe: bool,
     #[serde(default)]
@@ -110,6 +110,9 @@ struct Raw {
     /// Jars of the test class path outside the workspace.
     #[serde(default)]
     classpath: Vec<String>,
+    /// Jars of the test class path that the build packaged inside the workspace.
+    #[serde(default)]
+    packaged: Vec<String>,
     tests: Vec<RawTest>,
 }
 
@@ -236,55 +239,155 @@ fn run_dir(dir: &Path, session: &str) -> PathBuf {
     dir.join(if session.is_empty() { "env-run" } else { "run" })
 }
 
-/// The workspace's build tool: from `impact.json`, or Maven for the configuration-free default.
-fn tool(workspace: &Path) -> String {
-    read_json::<serde_json::Value>(&workspace.join("impact.json"))
-        .and_then(|config| config["tool"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "maven".into())
+/// The modules of a workspace and where the build puts their output: from `impact.json`, or a
+/// single Maven module for the configuration-free default.
+struct Layout {
+    workspace: PathBuf,
+    config: Config,
 }
 
-/// Compiled classes and resources, each marked `true` when it holds test output. Gradle keeps
-/// one directory per language and source set; sets named like `test` or `integTest` hold tests.
-fn outputs(workspace: &Path) -> Vec<(PathBuf, bool)> {
-    if tool(workspace) != "gradle" {
-        let target = workspace.join("target");
-        return vec![
-            (target.join("classes"), false),
-            (target.join("test-classes"), true),
-        ];
+impl Layout {
+    fn read(workspace: &Path) -> Result<Self> {
+        let path = workspace.join("impact.json");
+        let config = match path.is_file() {
+            true => Config::read(workspace)?,
+            false => serde_json::from_value(serde_json::json!({
+                "tool": "maven", "modules": {".": []},
+            }))?,
+        };
+        Ok(Self {
+            workspace: workspace.to_owned(),
+            config,
+        })
     }
-    let build = workspace.join("build");
-    // The agent receives these before the first compilation, so conventional ones always count.
-    let mut dirs: Vec<PathBuf> = ["java", "kotlin", "groovy", "scala"]
-        .iter()
-        .flat_map(|l| ["main", "test"].map(|s| build.join("classes").join(l).join(s)))
-        .chain(["main", "test"].map(|s| build.join("resources").join(s)))
-        .collect();
-    let languages = fs::read_dir(build.join("classes"))
-        .into_iter()
-        .flatten()
-        .flatten();
-    for language in languages.map(|e| e.path()) {
-        for set in fs::read_dir(&language).into_iter().flatten().flatten() {
-            dirs.push(set.path());
+
+    fn dir(&self, module: &str) -> PathBuf {
+        match module {
+            "." => self.workspace.clone(),
+            module => self.workspace.join(module),
         }
     }
-    for set in fs::read_dir(build.join("resources"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        dirs.push(set.path());
+
+    /// Compiled classes and resources of every module, each marked `true` when it holds test
+    /// output.
+    fn outputs(&self) -> Vec<(PathBuf, bool)> {
+        self.config
+            .modules
+            .keys()
+            .flat_map(|module| self.module_outputs(module))
+            .collect()
     }
-    dirs.sort();
-    dirs.dedup();
-    dirs.into_iter()
-        .map(|dir| {
-            let set = dir.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            let test = set.is_some_and(|s| s.contains("test"));
-            (dir, test)
-        })
-        .collect()
+
+    /// Gradle keeps one directory per language and source set; sets named like `test` or
+    /// `integTest` hold tests.
+    fn module_outputs(&self, module: &str) -> Vec<(PathBuf, bool)> {
+        let dir = self.dir(module);
+        if self.config.tool != "gradle" {
+            let target = dir.join("target");
+            return vec![
+                (target.join("classes"), false),
+                (target.join("test-classes"), true),
+            ];
+        }
+        let build = dir.join("build");
+        // The agent receives these before the first compilation, so conventional ones always
+        // count.
+        let mut dirs: Vec<PathBuf> = ["java", "kotlin", "groovy", "scala"]
+            .iter()
+            .flat_map(|l| ["main", "test"].map(|s| build.join("classes").join(l).join(s)))
+            .chain(["main", "test"].map(|s| build.join("resources").join(s)))
+            .collect();
+        let languages = fs::read_dir(build.join("classes"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        for language in languages.map(|e| e.path()) {
+            for set in fs::read_dir(&language).into_iter().flatten().flatten() {
+                dirs.push(set.path());
+            }
+        }
+        for set in fs::read_dir(build.join("resources"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            dirs.push(set.path());
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs.into_iter()
+            .map(|dir| {
+                let set = dir.file_name().map(|n| n.to_string_lossy().to_lowercase());
+                let test = set.is_some_and(|s| s.contains("test"));
+                (dir, test)
+            })
+            .collect()
+    }
+
+    /// The modules `module` depends on, directly or not.
+    fn dependencies(&self, module: &str) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![module];
+        while let Some(at) = stack.pop() {
+            for next in self.config.modules.get(at).into_iter().flatten() {
+                if next != module && out.insert(next.as_str()) {
+                    stack.push(next);
+                }
+            }
+        }
+        out
+    }
+
+    /// The output directories a test JVM of `module` may load classes from.
+    fn visible(&self, module: &str) -> Vec<(PathBuf, bool, bool)> {
+        let own = self.module_outputs(module).into_iter();
+        let mut out: Vec<_> = own.map(|(dir, test)| (dir, test, true)).collect();
+        for dependency in self.dependencies(module) {
+            let shares = self.config.shares_tests(dependency);
+            out.extend(
+                self.module_outputs(dependency)
+                    .into_iter()
+                    .filter(|(dir, test)| !test || shares || dir.ends_with("testFixtures"))
+                    .map(|(dir, test)| (dir, test, false)),
+            );
+        }
+        out
+    }
+
+    /// The module whose tests the JVM runs, from the directory its build tool names.
+    fn module(&self, dir: Option<&str>) -> Result<String> {
+        if self.config.modules.keys().eq(["."]) {
+            return Ok(".".into());
+        }
+        let dir = dir.ok_or("The test JVM does not name its module directory")?;
+        let dir = Path::new(dir).canonicalize()?;
+        self.config
+            .modules
+            .keys()
+            .find(|m| self.dir(m).canonicalize().is_ok_and(|d| d == dir))
+            .cloned()
+            .ok_or_else(|| format!("{} is no module of impact.json", dir.display()).into())
+    }
+}
+
+/// How selections name a test class: with its module, except in the workspace's root.
+fn qualified(module: &str, test: &str) -> String {
+    match module {
+        "." => test.to_owned(),
+        module => format!("{module}:{test}"),
+    }
+}
+
+/// The [`qualified`] name of the top-level class in a report's `module:suite:class`. Without
+/// other modules, reports of nested builds count for the workspace itself.
+fn reported_class(config: &Config, id: &str) -> String {
+    let (prefix, class) = id.rsplit_once(':').unwrap_or((".", id));
+    let class = class.split('$').next().unwrap_or(class);
+    let module = prefix.rsplit_once(':').map_or(prefix, |(module, _)| module);
+    match config.modules.keys().eq(["."]) {
+        true => class.to_owned(),
+        false => qualified(module, class),
+    }
 }
 
 /// Marks directories whose listing a test read, as the agent reports them.
@@ -302,10 +405,69 @@ fn file_hash(path: &Path) -> String {
 
 /// The state of a recorded key: for a listed directory (`ls:` prefix), its listing.
 fn recorded_hash(workspace: &Path, key: &str) -> String {
-    match key.strip_prefix(LISTED) {
-        Some(dir) => listing_hash(&workspace.join(dir)),
+    if let Some(dir) = key.strip_prefix(LISTED) {
+        return listing_hash(&workspace.join(dir));
+    }
+    match key.strip_prefix(JAR) {
+        Some(jar) => packaged_hash(workspace, &workspace.join(jar)),
         None => file_hash(&workspace.join(key)),
     }
+}
+
+/// The state of a jar the build packaged: its entries, without the project classes that the
+/// method probes cover and the files that every build stamps anew.
+fn packaged_hash(workspace: &Path, jar: &Path) -> String {
+    let Ok(bytes) = fs::read(jar) else {
+        return "-".into();
+    };
+    let (Some(entries), Ok(layout)) = (jar_entries(&bytes), Layout::read(workspace)) else {
+        return bytecode::hash(&bytes);
+    };
+    let outputs = layout.outputs();
+    let mut kept: Vec<String> = entries
+        .into_iter()
+        .filter(|(name, _)| {
+            let stamped = name == "META-INF/build-info.properties"
+                || name.starts_with("META-INF/maven/") && name.ends_with("/pom.properties");
+            let probed = name.ends_with(".class")
+                && !name.starts_with("META-INF/")
+                && outputs.iter().any(|(dir, _)| dir.join(name).is_file());
+            !stamped && !probed
+        })
+        .map(|(name, crc)| format!("{crc:08x} {name}"))
+        .collect();
+    kept.sort();
+    bytecode::hash(kept.join("\n").as_bytes())
+}
+
+/// Name and CRC-32 of each entry in a zip file's central directory, or `None` when it has a
+/// form this does not read, such as Zip64.
+fn jar_entries(bytes: &[u8]) -> Option<Vec<(String, u32)>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let end = (0..=bytes.len().checked_sub(22)?)
+        .rev()
+        .take(1 << 16)
+        .find(|&at| bytes[at..].starts_with(b"PK\x05\x06"))?;
+    let count = u16_at(end + 10)?;
+    let size = u32_at(end + 12)?;
+    if count == u16::MAX || size == u32::MAX {
+        return None;
+    }
+    // Relative to the end record: a launch script in front of the archive shifts the offset.
+    let mut at = end.checked_sub(size as usize)?;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if !bytes.get(at..)?.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let name = u16_at(at + 28)? as usize;
+        let rest = u16_at(at + 30)? as usize + u16_at(at + 32)? as usize;
+        let text = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name)?);
+        entries.push((text.into_owned(), u32_at(at + 16)?));
+        at += 46 + name + rest;
+    }
+    (at == end).then_some(entries)
 }
 
 /// [`recorded_hash`] of each file once per command: overlapping test classes all list the
@@ -360,10 +522,12 @@ fn file_state(path: &Path) -> String {
     bytecode::hash(&bytes)
 }
 
-/// The build output as it is now.
+/// The build output as it is now, as the test JVMs of one module see it.
 struct Current {
     digests: BTreeMap<String, bytecode::Digest>,
     classes: Vec<classes::Class>,
+    /// Whether each class is the module's own, rather than one of its dependencies'.
+    own: Vec<bool>,
     index: BTreeMap<String, usize>,
     component: Vec<bool>,
     context: Vec<bool>,
@@ -371,6 +535,26 @@ struct Current {
     resources: String,
     /// Modification time of the newest class file.
     newest: SystemTime,
+    /// Classes with TestNG methods that prepare or create other classes' tests.
+    suite_wide: BTreeSet<String>,
+    /// Some TestNG test needs the tests of a group, which any class may hold.
+    grouped: bool,
+}
+
+/// TestNG annotations whose methods reach beyond the class declaring them.
+const SUITE_WIDE: &[&str] = &[
+    "BeforeSuite",
+    "AfterSuite",
+    "BeforeTest",
+    "AfterTest",
+    "BeforeGroups",
+    "AfterGroups",
+    "Factory",
+];
+
+/// Whether a class file's constant pool holds `text`.
+fn mentions(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
 /// Build inputs: the workspace's, and the parent POMs it inherits from outside it.
@@ -424,18 +608,18 @@ fn build_inputs(workspace: &Path) -> Result<String> {
 }
 
 impl Current {
-    fn load(workspace: &Path) -> Result<Self> {
+    fn load(layout: &Layout, module: &str) -> Result<Self> {
         fn walk(
             root: &Path,
             dir: &Path,
-            test: bool,
+            (test, own): (bool, bool),
             current: &mut Current,
             resources: &mut Vec<String>,
         ) -> Result<()> {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
                 if path.is_dir() {
-                    walk(root, &path, test, current, resources)?;
+                    walk(root, &path, (test, own), current, resources)?;
                 } else if path.extension().is_some_and(|e| e == "class") {
                     let bytes = fs::read(&path)?;
                     if let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) {
@@ -448,6 +632,32 @@ impl Current {
                         continue;
                     }
                     class.test = test;
+                    if let Some(&known) = current.index.get(&class.name).filter(|_| !own) {
+                        // The module's own class comes first on the class path. Between two
+                        // dependencies the order is unknown here.
+                        if current.own[known]
+                            || current.digests.get(&class.name) == Some(&digest)
+                            || class.name.ends_with("package-info")
+                        {
+                            continue;
+                        }
+                        return Err(format!(
+                            "{} is in several modules; see {}",
+                            class.name,
+                            path.display()
+                        )
+                        .into());
+                    }
+                    current.own.push(own);
+                    if mentions(&bytes, "Lorg/testng/annotations/") {
+                        current.grouped |= mentions(&bytes, "dependsOnGroups");
+                        if SUITE_WIDE
+                            .iter()
+                            .any(|a| mentions(&bytes, &format!("Lorg/testng/annotations/{a};")))
+                        {
+                            current.suite_wide.insert(class.name.clone());
+                        }
+                    }
                     current
                         .index
                         .insert(class.name.clone(), current.classes.len());
@@ -463,20 +673,24 @@ impl Current {
             }
             Ok(())
         }
+        let workspace = &layout.workspace;
         let mut current = Current {
             digests: BTreeMap::new(),
             classes: Vec::new(),
+            own: Vec::new(),
             index: BTreeMap::new(),
             component: Vec::new(),
             context: Vec::new(),
             build: build_inputs(workspace)?,
             resources: String::new(),
             newest: SystemTime::UNIX_EPOCH,
+            suite_wide: BTreeSet::new(),
+            grouped: false,
         };
         let mut resources = Vec::new();
-        for (dir, test) in outputs(workspace) {
+        for (dir, test, own) in layout.visible(module) {
             if dir.is_dir() {
-                walk(workspace, &dir, test, &mut current, &mut resources)?;
+                walk(workspace, &dir, (test, own), &mut current, &mut resources)?;
             }
         }
         resources.sort();
@@ -532,13 +746,28 @@ impl Current {
         self.digests.get(owner)?.methods.get(method)
     }
 
-    /// Binary names of the top-level test classes.
+    /// Binary names of the module's top-level test classes.
     fn tests(&self) -> BTreeSet<String> {
         self.classes
             .iter()
+            .zip(&self.own)
+            .filter(|(_, own)| **own)
+            .map(|(c, _)| c)
             .filter(|c| c.test && !c.annotation && !c.abstract_ && !c.name.contains('$'))
             .map(|c| c.name.replace('/', "."))
             .collect()
+    }
+
+    /// Whether dropping a TestNG class could change what the others see or run.
+    fn shapes_suite(&self, test: &str) -> bool {
+        let mut pending = vec![test.replace('.', "/")];
+        while let Some(name) = pending.pop() {
+            if self.grouped || self.suite_wide.contains(&name) {
+                return true;
+            }
+            pending.extend(self.class(&name).into_iter().flat_map(|c| c.supers.clone()));
+        }
+        false
     }
 
     fn context_test(&self, test: &str) -> bool {
@@ -649,7 +878,13 @@ fn relative(root: &Path, path: &str) -> Option<String> {
     ];
     let skip = relative.is_empty()
         || relative.starts_with(".sieve/")
-        || scratch.iter().any(|s| relative.starts_with(s));
+        || scratch.iter().any(|s| {
+            // In the root, or in a module below it.
+            relative.find(s).is_some_and(|at| {
+                let module = &relative[..at];
+                module.is_empty() || module.ends_with('/') && !module.contains("src/")
+            })
+        });
     (!skip).then_some(relative)
 }
 
@@ -665,11 +900,19 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn record_path(dir: &Path, test: &str) -> PathBuf {
-    dir.join("records").join(format!("{test}.json"))
+/// A module's name in the one flat directory of records; `%` keeps `a/b` and `a%2Fb` apart.
+fn encoded(module: &str) -> String {
+    module.replace('%', "%25").replace('/', "%2F")
 }
 
-/// Marks library jars in the method names and paths the agent reports.
+fn record_path(dir: &Path, module: &str, test: &str) -> PathBuf {
+    let test = qualified(&encoded(module), test);
+    dir.join("records")
+        .join(format!("{}.json", test.replace(':', "%3A")))
+}
+
+/// Marks jars in the method names and paths the agent reports, and in a record's files those
+/// that the build packaged inside the workspace.
 const JAR: &str = "jar:";
 
 /// The slot a jar fills on the class path: its file name without the version, so that a bump
@@ -844,12 +1087,22 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     let raw: Raw = serde_json::from_slice(&fs::read(&raw_path)?)?;
     let dir = prepare(&workspace)?;
     let _execution = execution_guard(&dir, &raw.session)?;
-    let context = jvm_context(&workspace, &dir);
+    let (context, home) = jvm_context(&workspace, &dir);
+    let layout = Layout::read(&workspace)?;
+    let module = &layout.module(home.as_deref())?;
     let _lock = Lock::acquire(&dir, "lock")?;
     let mut summary = Summary {
-        ran: raw.tests.iter().map(|t| t.name.clone()).collect(),
-        dropped: raw.dropped.iter().cloned().collect(),
-        dropped_methods: raw.dropped_methods.clone(),
+        ran: raw
+            .tests
+            .iter()
+            .map(|t| qualified(module, &t.name))
+            .collect(),
+        dropped: raw.dropped.iter().map(|t| qualified(module, t)).collect(),
+        dropped_methods: raw
+            .dropped_methods
+            .iter()
+            .map(|t| qualified(module, t))
+            .collect(),
         notes: Vec::new(),
         reliable: false,
     };
@@ -872,14 +1125,14 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     } else if raw.parallel {
         summary
             .notes
-            .push("Overlapping test classes share conservative runtime evidence".into());
+            .push("Test classes ran in parallel; work outside their own threads counts for all that overlapped".into());
     }
     for error in &raw.errors {
         summary
             .notes
             .push(format!("Agent error, no records kept: {error}"));
     }
-    let current = Current::load(&workspace)?;
+    let current = Current::load(&layout, module)?;
     // Class files rewritten while the JVM ran, as by an IDE's build, were not what it tested.
     let started = SystemTime::UNIX_EPOCH + Duration::from_millis(raw.started);
     let trusted = trusted && !(raw.started > 0 && current.newest > started);
@@ -903,8 +1156,18 @@ pub fn record(args: Vec<String>) -> Result<u8> {
         .map(|(s, h)| (h.as_str(), s.as_str()))
         .collect();
     let hashes = Hashes::new(&workspace);
+    // Any test may have read, or missed, a resource in a jar on its class path.
+    let packaged: BTreeSet<String> = raw
+        .packaged
+        .iter()
+        .filter_map(|jar| relative(&workspace, jar))
+        .collect();
+    let mut outside = Outside {
+        outputs: layout.outputs(),
+        known: BTreeMap::new(),
+    };
     for test in raw.tests {
-        let path = record_path(&dir, &test.name);
+        let path = record_path(&dir, module, &test.name);
         let hash = current.test_hash(&test.name);
         let kept = read_json::<Record>(&path).filter(|r| r.test == hash && r.context == context);
         if !test.passed {
@@ -933,7 +1196,20 @@ pub fn record(args: Vec<String>) -> Result<u8> {
             summary.reliable = false;
             summary.notes.push(format!(
                 "{}: no method of the test class was probed; no record kept",
-                test.name
+                qualified(module, &test.name)
+            ));
+            continue;
+        }
+        if let Some(owner) = test.methods.iter().find_map(|m| {
+            let (owner, _) = m.split_once('#').filter(|_| !m.starts_with(JAR))?;
+            (!current.digests.contains_key(owner) && outside.holds(owner)).then_some(owner)
+        }) {
+            // Its later changes would go unnoticed.
+            summary.reliable = false;
+            summary.notes.push(format!(
+                "{}: ran {owner} from a module that impact.json does not list as a dependency \
+                 of {module}; no record kept (run sieve refresh)",
+                qualified(module, &test.name)
             ));
             continue;
         }
@@ -946,11 +1222,17 @@ pub fn record(args: Vec<String>) -> Result<u8> {
         let mut files: BTreeSet<String> = test
             .files
             .iter()
-            .filter(|f| !f.starts_with(JAR))
-            .filter_map(|f| match f.strip_prefix(LISTED) {
-                Some(dir) => relative(&workspace, dir).map(|d| format!("{LISTED}{d}")),
-                None => relative(&workspace, f),
+            .chain(test.methods.iter().filter(|m| m.starts_with(JAR)))
+            .filter_map(|f| {
+                for prefix in [LISTED, JAR] {
+                    if let Some(path) = f.strip_prefix(prefix) {
+                        return relative(&workspace, path).map(|p| format!("{prefix}{p}"));
+                    }
+                }
+                // The class loader opens these; their content counts entry by entry.
+                relative(&workspace, f).filter(|f| !packaged.contains(f))
             })
+            .chain(packaged.iter().map(|p| format!("{JAR}{p}")))
             .collect();
         // Jars outside the class path, such as other agents, are not the build's to bump.
         let mut used: BTreeMap<String, String> = test
@@ -994,7 +1276,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
             }
             summary.notes.push(format!(
                 "{}: incomplete method evidence; retaining previous hashes",
-                test.name
+                qualified(module, &test.name)
             ));
             continue;
         }
@@ -1044,6 +1326,28 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     fs::create_dir_all(&run)?;
     write_json(&run.join(format!("{name}.json")), &summary)?;
     Ok(0)
+}
+
+/// Tells project classes that a module's records cannot follow from generated ones, which have
+/// no class file.
+struct Outside {
+    outputs: Vec<(PathBuf, bool)>,
+    known: BTreeMap<String, bool>,
+}
+
+impl Outside {
+    fn holds(&mut self, owner: &str) -> bool {
+        if let Some(known) = self.known.get(owner) {
+            return *known;
+        }
+        let file = format!("{owner}.class");
+        let found = self
+            .outputs
+            .iter()
+            .any(|(dir, _)| dir.join(&file).is_file());
+        self.known.insert(owner.into(), found);
+        found
+    }
 }
 
 /// Removes snapshots that no record refers to any more.
@@ -1717,6 +2021,8 @@ const VOLATILE: &[&str] = &[
     "surefire.test.class.path",
     "java.vm.compressedOopsMode",
     "org.gradle.test.worker",
+    "maven.ext.class.path",
+    "sieve.skip",
 ];
 
 /// Properties that jgitver and git-commit-id-maven-plugin set per commit and per dirty tree.
@@ -1753,11 +2059,21 @@ const HOST: &[&str] = &[
 ];
 
 /// The test-JVM context digest from the agent's inputs on standard input, or empty without
-/// them. Also lists the context's inputs in `contexts/` for `context_change`.
-fn jvm_context(workspace: &Path, dir: &Path) -> String {
+/// them, and the directory of the module it tests. Also lists the context's inputs in
+/// `contexts/` for `context_change`.
+fn jvm_context(workspace: &Path, dir: &Path) -> (String, Option<String>) {
     let Ok(inputs) = serde_json::from_reader::<_, Inputs>(std::io::stdin().lock()) else {
-        return String::new();
+        return (String::new(), None);
     };
+    // Sieve's init script sets the first on Gradle, Surefire and Failsafe the second.
+    let home = ["sieve.module", "basedir", "user.dir"]
+        .iter()
+        .find_map(|name| inputs.properties.get(*name))
+        .cloned();
+    (context_digest(workspace, dir, &inputs), home)
+}
+
+fn context_digest(workspace: &Path, dir: &Path, inputs: &Inputs) -> String {
     let option = |key: &str| inputs.options.get(key).map_or("", String::as_str);
     let portable = option("portable") == "true";
     let ignored: Vec<&str> = option("ignore_properties")
@@ -2243,15 +2559,34 @@ impl Decider<'_> {
 /// Test classes that reach no change since `base` by static analysis, or `None` when that
 /// cannot be established.
 fn statically_unreached(
-    workspace: &Path,
+    layout: &Layout,
+    module: &str,
     current: &Current,
     base: &str,
 ) -> Result<Option<BTreeSet<String>>> {
+    let Layout { workspace, config } = layout;
     // A single module needs no graph fingerprint: build inputs changed since the base select
     // everything anyway.
-    let config = Config::read(workspace)?;
+    if config.modules.len() > 1 {
+        let now = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
+        if config.build_fingerprint.as_ref() != Some(&now) {
+            return Err("impact.json is out of date; run sieve refresh".into());
+        }
+    }
     let (changed, prefix, merge_base) = crate::changed_paths(workspace, base)?;
-    let selection = config.select(changed, &prefix);
+    let mut selection = config.select(changed, &prefix);
+    if selection.mode == "MODULES" {
+        if !selection.modules.contains(module) {
+            return Ok(Some(current.tests()));
+        }
+        // Classes of other modules are not in `current`, and cannot reach this one's tests.
+        let visible = layout.dependencies(module);
+        selection.sources.retain(|path| {
+            config
+                .module_of(path)
+                .is_none_or(|owner| owner == module || visible.contains(owner))
+        });
+    }
     Ok(match selection.mode {
         "NONE" => Some(current.tests()),
         "MODULES" if !selection.sources.iter().any(|p| config.generated_input(p)) => {
@@ -2290,7 +2625,10 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
     let dir = prepare(&workspace)?;
     let session = options.get("--session").map_or("", String::as_str);
     let _execution = execution_guard(&dir, session)?;
-    let context = &jvm_context(&workspace, &dir);
+    let (context, home) = jvm_context(&workspace, &dir);
+    let context = &context;
+    let layout = Layout::read(&workspace)?;
+    let module = &layout.module(home.as_deref())?;
     let classpath = match options.get("--classpath") {
         Some(file) => {
             let jars: Vec<String> = fs::read_to_string(file)?
@@ -2305,20 +2643,15 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
         }
         None => None,
     };
-    let current = Current::load(&workspace)?;
+    let current = Current::load(&layout, module)?;
     let now = current.snapshot();
     let tests = current.tests();
-    let config = if workspace.join("impact.json").is_file() {
-        Some(Config::read(&workspace)?)
-    } else {
-        None
-    };
     let forced: BTreeSet<String> = current
         .classes
         .iter()
         .filter(|class| class.test)
         .map(|class| class.name.replace('/', "."))
-        .filter(|name| config.as_ref().is_some_and(|c| c.must_run(name)))
+        .filter(|name| layout.config.must_run(name))
         .map(|name| name.split('$').next().unwrap().to_owned())
         .collect();
     let mut decider = Decider {
@@ -2349,6 +2682,13 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
             reasons.insert(test.clone(), "Always run: matched must_run policy".into());
             continue;
         }
+        if decider.current.shapes_suite(test) {
+            reasons.insert(
+                test.clone(),
+                "Always run: TestNG setup, factory or group shared between classes".into(),
+            );
+            continue;
+        }
         if broken {
             // Test hook: a selector that drops everything, which planted bugs must catch.
             skip.insert(test.clone());
@@ -2364,7 +2704,7 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
             );
             continue;
         }
-        let reason = match read_json::<Record>(&record_path(&dir, test)) {
+        let reason = match read_json::<Record>(&record_path(&dir, module, test)) {
             Some(record) if decider.current.context_test(test) && record.spring => {
                 let components = record
                     .methods
@@ -2399,7 +2739,7 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
             None => {
                 let unreached = unreached.get_or_insert_with(|| {
                     let base = options.get("--base")?;
-                    statically_unreached(&workspace, &decider.current, base).unwrap_or_else(
+                    statically_unreached(&layout, module, &decider.current, base).unwrap_or_else(
                         |error| {
                             eprintln!("Static fallback unavailable: {error}");
                             None
@@ -2451,6 +2791,10 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
     // Named after the test JVM (its scratch files are `decide-<pid>-…`), so that `run` can take
     // each test's reason from the JVM that ran or dropped it.
     let name = format!("decisions-{}.json", jvm_pid(&out, "decide"));
+    let reasons: BTreeMap<String, String> = reasons
+        .into_iter()
+        .map(|(test, reason)| (qualified(module, &test), reason))
+        .collect();
     let run = run_dir(&dir, session);
     fs::create_dir_all(&run)?;
     write_json(&run.join(name), &reasons)?;
@@ -2542,7 +2886,11 @@ fn agent_option(
     let jar = agent_jar()?;
     let exe = env::current_exe()?.canonicalize()?;
     let mut props = String::new();
-    let outputs: Vec<String> = outputs(workspace).iter().map(|(d, _)| plain(d)).collect();
+    let outputs: Vec<String> = Layout::read(workspace)?
+        .outputs()
+        .iter()
+        .map(|(d, _)| plain(d))
+        .collect();
     let separator = if cfg!(windows) { ";" } else { ":" };
     for (key, value) in [
         ("workspace", plain(workspace)),
@@ -2592,12 +2940,9 @@ fn java_options(option: &str) -> String {
     }
 }
 
-fn single_module(config: &Config) -> Result<()> {
-    if !matches!(config.tool.as_str(), "maven" | "gradle") || config.modules.keys().ne(["."]) {
-        return Err(
-            "\"records\" needs a single-module Maven or Gradle project (modules {\".\": []})"
-                .into(),
-        );
+fn supported(config: &Config) -> Result<()> {
+    if !matches!(config.tool.as_str(), "maven" | "gradle") {
+        return Err("\"records\" needs a Maven or Gradle project".into());
     }
     Ok(())
 }
@@ -2610,13 +2955,12 @@ pub fn env_command(args: Vec<String>) -> Result<u8> {
         PathBuf::from(options.get("--workspace").map_or(".", String::as_str)).canonicalize()?;
     let config = match workspace.join("impact.json").is_file() {
         true => Config::read(&workspace)?,
-        false => Config::local_default(&workspace)
-            .ok_or("No impact.json, and not a single-module Maven project")?,
+        false => Config::local_default(&workspace).ok_or("No impact.json; run sieve init")?,
     };
     if config.tool != "maven" {
         return Err("sieve env is for plain Maven; on Gradle, use sieve run".into());
     }
-    single_module(&config)?;
+    supported(&config)?;
     let dir = prepare(&workspace)?;
     let _execution = execution_guard(&dir, "")?;
     println!(
@@ -2698,14 +3042,24 @@ fn tree(config: &Config, workspace: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 /// The last `sieve run` in local mode.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct LastRun {
     key: String,
     passed: bool,
+    /// The build output holds everything in `tree`: the run compiled it, whether or not its
+    /// tests passed.
+    #[serde(default)]
+    compiled: bool,
     #[serde(default)]
     context: String,
     build: String,
     tree: BTreeMap<String, String>,
+    /// Jars and other agents of the test JVMs.
+    #[serde(default)]
+    external: String,
+    /// After a passing run of several modules.
+    #[serde(default)]
+    modules: BTreeMap<String, ModuleRun>,
 }
 
 /// Why the build must start with `clean`: output from deleted or renamed files, or from
@@ -2719,10 +3073,10 @@ fn clean_reason(
     let Some(last) = last else {
         return Some("No earlier local run".into());
     };
-    if !last.passed {
+    if !last.compiled {
         // Pending state is written before Maven starts. An interrupted clean must never
         // make preserved-metadata source edits look compiled to the next run.
-        return Some("Earlier local run did not pass or finish".into());
+        return Some("Earlier local run did not compile or finish".into());
     }
     if last.build != build {
         return Some("Build input changed".into());
@@ -2747,44 +3101,97 @@ fn clean_reason(
         .map(|(path, _)| format!("Generated input changed: {path}"))
 }
 
-/// Content hashes of every file that any record lists, so that an edit to one of them ends the
-/// fast path even where the tree leaves it out (ignored and Git-ignored paths).
-fn recorded_files(dir: &Path, workspace: &Path) -> String {
-    let mut files = BTreeSet::new();
+/// The files that records list, per module as [`record_path`] spells it.
+fn recorded_files(dir: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in fs::read_dir(dir.join("records"))
         .into_iter()
         .flatten()
         .flatten()
     {
         if let Some(record) = read_json::<RecordInputs>(&entry.path()) {
-            files.extend(record.files.into_keys());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let module = name.split_once("%3A").map_or(".", |(module, _)| module);
+            files
+                .entry(module.to_owned())
+                .or_default()
+                .extend(record.files.into_keys());
         }
     }
-    let mut h = bytecode::Hasher::default();
-    for file in files {
-        h.field(file.as_bytes())
-            .field(recorded_hash(workspace, &file).as_bytes());
+    files
+}
+
+/// What a module's tests depended on when they last passed, without its sources.
+#[derive(Default, Serialize, Deserialize)]
+struct ModuleRun {
+    state: String,
+    /// [`qualified`] names.
+    tests: BTreeSet<String>,
+}
+
+/// Per module, a digest of the build output its tests see and of the files its records list,
+/// so that an edit to one of them counts even where the tree leaves it out.
+fn module_states(layout: &Layout, dir: &Path) -> Result<BTreeMap<String, String>> {
+    let hashes = Hashes::new(&layout.workspace);
+    let recorded = recorded_files(dir);
+    let mut outputs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut states = BTreeMap::new();
+    for module in layout.config.modules.keys() {
+        let mut h = bytecode::Hasher::default();
+        for (dir, _, _) in layout.visible(module) {
+            if !outputs.contains_key(&dir) {
+                outputs.insert(dir.clone(), output_state(&dir)?);
+            }
+            h.field(dir.to_string_lossy().as_bytes())
+                .field(outputs[&dir].as_bytes());
+        }
+        for file in recorded.get(&encoded(module)).into_iter().flatten() {
+            h.field(file.as_bytes()).field(hashes.of(file).as_bytes());
+        }
+        states.insert(module.clone(), h.finish());
     }
-    h.finish()
+    Ok(states)
+}
+
+/// The modules whose tests no change since the last passing run reaches, by the module graph:
+/// their test JVMs need not start to find that out.
+fn unreached_modules(
+    layout: &Layout,
+    last: &LastRun,
+    changed: &BTreeSet<String>,
+    states: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let Layout { workspace, config } = layout;
+    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
+    if config.build_fingerprint.as_ref() != Some(&graph) {
+        return Ok(BTreeSet::new());
+    }
+    let selected = config.select(changed.clone(), "").modules;
+    Ok(last
+        .modules
+        .iter()
+        .filter(|(module, run)| {
+            !selected.contains(*module) && states.get(*module) == Some(&run.state)
+        })
+        .map(|(module, _)| module.clone())
+        .collect())
 }
 
 /// Marks the records of test classes that failed in the build reports, and after a failed
 /// build, of those that ran without the agent reporting them, as failed. Returns them.
 fn mark_failures(
+    config: &Config,
     dir: &Path,
     workspace: &Path,
     reported: &BTreeSet<String>,
     success: bool,
 ) -> Result<BTreeSet<String>> {
-    let reports = match crate::reports::read_reports(workspace, &tool(workspace)) {
+    let reports = match crate::reports::read_reports(workspace, &config.tool) {
         Ok(reports) => reports,
         Err(error) if success => return Err(error),
         Err(_) => Default::default(),
     };
-    let class = |id: &String| {
-        let name = id.rsplit(':').next().unwrap_or(id);
-        name.split('$').next().unwrap_or(name).to_owned()
-    };
+    let class = |id: &String| reported_class(config, id);
     let mut failed: BTreeSet<String> = reports.failed.iter().map(class).collect();
     if !success {
         failed.extend(
@@ -2800,7 +3207,8 @@ fn mark_failures(
     }
     let _lock = Lock::acquire(dir, "lock")?;
     for test in &failed {
-        let path = record_path(dir, test);
+        let (module, class) = test.rsplit_once(':').unwrap_or((".", test));
+        let path = record_path(dir, module, class);
         if let Some(mut record) = read_json::<Record>(&path) {
             record.passed = false;
             write_json(&path, &record)?;
@@ -2897,9 +3305,15 @@ fn jvm_pid(path: &Path, prefix: &str) -> String {
         .map_or_else(|| std::process::id().to_string(), str::to_owned)
 }
 
-fn summarize(dir: &Path, selection: &mut Selection) -> Result<bool> {
+/// Adds what the test JVMs decided and ran to the selection, and the tests of modules whose
+/// JVMs did not start.
+fn summarize(dir: &Path, selection: &mut Selection, quiet: BTreeSet<String>) -> Result<bool> {
     let mut ran = BTreeSet::new();
-    let mut dropped = BTreeSet::new();
+    for test in &quiet {
+        let reason = "No change since the last passing run reaches the module".into();
+        selection.reasons.insert(test.clone(), reason);
+    }
+    let mut dropped = quiet;
     let mut decided = false;
     let mut reliable = true;
     let mut notes = Vec::new();
@@ -2975,7 +3389,7 @@ fn summarize(dir: &Path, selection: &mut Selection) -> Result<bool> {
         (false, false) => "SUBSET",
     };
     if !decided && !ran.is_empty() && notes.is_empty() {
-        notes.push("No record selection decision was reported by the test JVM; check .sieve/agent.log and the build output (requires Java 17+ and a supported JUnit Platform provider)".into());
+        notes.push("No record selection decision was reported by the test JVM; check .sieve/agent.log and the build output (requires Java 17+ and JUnit or TestNG)".into());
     }
     if !notes.is_empty() {
         selection.reason = format!("{}; {}", selection.reason, notes.join("; "));
@@ -3186,7 +3600,8 @@ fn invocation(
     Ok(h.finish())
 }
 
-fn output_state(workspace: &Path) -> Result<String> {
+/// Digest of every file below an output directory.
+fn output_state(dir: &Path) -> Result<String> {
     fn collect(dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<()> {
         if !dir.is_dir() {
             return Ok(());
@@ -3202,10 +3617,34 @@ fn output_state(workspace: &Path) -> Result<String> {
         Ok(())
     }
     let mut files = BTreeMap::new();
-    for (dir, _) in outputs(workspace) {
-        collect(&dir, &mut files)?;
-    }
+    collect(dir, &mut files)?;
     Ok(bytecode::hash(&serde_json::to_vec(&files)?))
+}
+
+/// The tree to compare the next one with, and whether the build output holds it. A failed
+/// Maven build leaves later modules as an earlier run built them, or as unknown.
+fn compiled_tree(
+    config: &Config,
+    last: Option<&LastRun>,
+    tree: BTreeMap<String, String>,
+    success: bool,
+    tested: &BTreeSet<String>,
+) -> (BTreeMap<String, String>, bool) {
+    let behind = |path: &str| match config.module_of(path) {
+        Some(module) => !tested.contains(module),
+        None => true,
+    };
+    if success || !tested.is_empty() && config.modules.keys().all(|m| tested.contains(m)) {
+        return (tree, true);
+    }
+    let Some(last) = last.filter(|l| l.compiled && !tested.is_empty()) else {
+        return (tree, false);
+    };
+    let mut kept: BTreeMap<String, String> =
+        tree.into_iter().filter(|(path, _)| !behind(path)).collect();
+    let old = last.tree.iter().filter(|(path, _)| behind(path));
+    kept.extend(old.map(|(p, s)| (p.clone(), s.clone())));
+    (kept, true)
 }
 
 /// `sieve run` in local mode: one incremental Maven build with the agent.
@@ -3223,7 +3662,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     let explicit_executable = executable.is_some();
     let mut executable =
         executable.unwrap_or_else(|| crate::setup::default_executable(workspace, &config.tool));
-    single_module(config)?;
+    supported(config)?;
     let gradle = config.tool == "gradle";
     if gradle {
         if let Some(lever) = levers
@@ -3285,17 +3724,25 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         .field(context.as_bytes())
         .field(env!("CARGO_PKG_VERSION").as_bytes());
     // The files that records list, as they are now; stored with what this run recorded.
-    let keyed = |key: &bytecode::Hasher| -> Result<String> {
+    let layout = Layout::read(workspace)?;
+    let external = || -> Result<String> {
+        let mut h = bytecode::Hasher::default();
+        h.field(Jars::open(&dir).state().as_bytes())
+            .field(agent_inputs(&dir)?.as_bytes());
+        Ok(h.finish())
+    };
+    let keyed = |key: &bytecode::Hasher, states: &BTreeMap<String, String>| -> Result<String> {
         let mut key = key.clone();
-        key.field(recorded_files(&dir, workspace).as_bytes());
-        key.field(Jars::open(&dir).state().as_bytes());
-        key.field(agent_inputs(&dir)?.as_bytes());
+        key.field(external()?.as_bytes());
         // IDE and plain Maven builds can change bytecode without changing workspace sources.
-        key.field(output_state(workspace)?.as_bytes());
+        for state in states.values() {
+            key.field(state.as_bytes());
+        }
         Ok(key.finish())
     };
     let base_key = key;
-    let key = keyed(&base_key)?;
+    let states = module_states(&layout, &dir)?;
+    let key = keyed(&base_key, &states)?;
     let state = dir.join("last-run.json");
     let last: Option<LastRun> = read_json(&state);
     let mut selection = config.all("Test records decide inside the test JVM");
@@ -3342,11 +3789,10 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     write_json(
         &state,
         &LastRun {
-            key: String::new(),
-            passed: false,
             context: context.clone(),
             build: last.as_ref().map_or_else(String::new, |l| l.build.clone()),
             tree: seen,
+            ..LastRun::default()
         },
     )?;
     // A Gradle test JVM cannot see `--tests`, so named tests switch selection off here.
@@ -3361,6 +3807,24 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         last.as_ref()
             .is_some_and(|l| l.passed && l.context == context)
     });
+    // The extension that keeps a Maven module's tests from starting may be in use already.
+    let skippable = gradle || !crate::setup::own_maven_extensions(workspace, &extra);
+    let quiet = match &last {
+        Some(last)
+            if last.passed
+                && last.context == context
+                && last.build == build
+                && last.external == external()?
+                && mode == "select"
+                && !explicit
+                && clean.is_none()
+                && config.must_run.is_empty()
+                && skippable =>
+        {
+            unreached_modules(&layout, last, &selection.changed, &states)?
+        }
+        _ => BTreeSet::new(),
+    };
     let option = agent_option(
         workspace,
         &dir,
@@ -3404,9 +3868,25 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         &mut command,
         &mut args,
     );
+    if !quiet.is_empty() {
+        if gradle {
+            let modules = config.modules.keys().filter(|m| !quiet.contains(*m));
+            let modules: Vec<&str> = modules.map(String::as_str).collect();
+            args.push(format!("-Pimpact.modules={}", modules.join(",")));
+        } else {
+            let list = run_dir.join("skip.txt");
+            let dirs = quiet.iter().map(|m| plain(&layout.dir(m)) + "\n");
+            fs::write(&list, dirs.collect::<String>())?;
+            args.push(format!(
+                "-Dmaven.ext.class.path={}",
+                plain(&maven_extension()?)
+            ));
+            args.push(format!("-Dsieve.skip={}", plain(&list)));
+        }
+    }
     args.extend(extra);
     // Reports of dropped tests would otherwise survive from earlier runs.
-    crate::timing::clear_reports(workspace)?;
+    crate::timing::clear_reports(workspace, &config.tool)?;
     selection.reason = match &clean {
         Some(reason) => format!("{}; clean: {reason}", selection.reason),
         None if gradle => format!("{}; incremental build, Gradle daemon", selection.reason),
@@ -3419,7 +3899,30 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         build_tool.env("JDK_JAVA_OPTIONS", java_options(&option));
     }
     let status = build_tool.current_dir(workspace).args(&args).status()?;
-    let reliable = summarize(&dir, &mut selection)?;
+    let last_tests = last.as_ref().map(|l| &l.modules);
+    let quiet_tests: BTreeSet<String> = quiet
+        .iter()
+        .filter_map(|module| last_tests?.get(module))
+        .flat_map(|run| run.tests.iter().cloned())
+        .collect();
+    let mut reliable = summarize(&dir, &mut selection, quiet_tests)?;
+    let now = module_states(&layout, &dir)?;
+    if !quiet.is_empty() {
+        selection.reason = format!(
+            "{}; no test JVM for {} of {} modules, which no change reaches",
+            selection.reason,
+            quiet.len(),
+            config.modules.len()
+        );
+        // The build itself changed what their tests see: the next run asks their records.
+        if let Some(module) = quiet.iter().find(|m| now.get(*m) != states.get(*m)) {
+            reliable = false;
+            selection.reason = format!(
+                "{}; the output of {module} changed without a source change",
+                selection.reason
+            );
+        }
+    }
     if !reliable {
         selection.reason = format!(
             "{}; incomplete runtime evidence; no-build shortcut disabled",
@@ -3430,7 +3933,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         selection.reason = format!("{}; the build failed before any test ran", selection.reason);
     }
     // Failures the agent could not record, such as a crashed fork or an ignored test failure.
-    let failed = mark_failures(&dir, workspace, &selection.tests, status.success())?;
+    let failed = mark_failures(config, &dir, workspace, &selection.tests, status.success())?;
     if !failed.is_empty() {
         selection.reason = format!("{}; failed: {}", selection.reason, failed.len());
     }
@@ -3442,21 +3945,13 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     let unobserved: BTreeSet<String> = native
         .executed
         .iter()
-        .map(|id| {
-            id.rsplit(':')
-                .next()
-                .unwrap_or(id)
-                .split('$')
-                .next()
-                .unwrap()
-                .to_owned()
-        })
+        .map(|id| reported_class(config, id))
         .filter(|name| !selection.tests.contains(name))
         .collect();
     let observed = unobserved.is_empty();
     if !observed {
         selection.reason = format!(
-            "{}; {} test classes ran without Sieve execution-listener events; record selection is inactive for them (requires Java 17+ and a supported JUnit Platform provider); no-build shortcut disabled",
+            "{}; {} test classes ran without Sieve execution-listener events; record selection is inactive for them (requires Java 17+ and JUnit or TestNG); no-build shortcut disabled",
             selection.reason,
             unobserved.len()
         );
@@ -3494,14 +3989,43 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     write(&selection)?;
     print_summary(&selection, config.modules.len());
     let passed = status.success() && failed.is_empty() && observed && reliable;
+    let mut modules: BTreeMap<String, ModuleRun> = BTreeMap::new();
+    let mut tested = BTreeSet::new();
+    for test in selection.tests.iter().chain(&selection.skipped) {
+        let module = test.rsplit_once(':').map_or(".", |(module, _)| module);
+        tested.insert(module.to_owned());
+        let run = modules.entry(module.to_owned()).or_default();
+        run.tests.insert(test.clone());
+    }
+    for (module, state) in &now {
+        modules.entry(module.clone()).or_default().state = state.clone();
+    }
+    // Test failures come after compilation; other failures may come before.
+    if !status.success() && failed.is_empty() {
+        tested.clear();
+    }
+    let (tree, compiled) = compiled_tree(config, last.as_ref(), tree, status.success(), &tested);
+    // Later modules still hold the output of the build inputs they were built with.
+    let build = match &last {
+        Some(last) if !status.success() && !config.modules.keys().all(|m| tested.contains(m)) => {
+            last.build.clone()
+        }
+        _ => build,
+    };
     write_json(
         &state,
         &LastRun {
-            key: keyed(&base_key)?,
+            key: keyed(&base_key, &now)?,
             passed,
+            compiled,
             context,
             build,
             tree,
+            external: external()?,
+            modules: match passed && config.modules.len() > 1 {
+                true => modules,
+                false => BTreeMap::new(),
+            },
         },
     )?;
     // The exit status stays Maven's, which ignored failures leave at success.
@@ -3520,17 +4044,18 @@ fn summarize_run(
     started: std::time::Instant,
     selection: &mut Selection,
 ) {
-    let test_dirs: Vec<PathBuf> = outputs(workspace)
-        .into_iter()
-        .filter(|(_, test)| *test)
-        .map(|(dir, _)| dir)
-        .collect();
+    let test_dirs = crate::summary::test_dirs(
+        workspace,
+        &config.modules.keys().cloned().collect(),
+        &config.tool,
+    );
     // A partial class must not replace its full-suite timing or case count.
     match crate::summary::finish(
         selection.skipped_methods.is_empty(),
         dir,
         workspace,
         &config.tool,
+        config.modules.keys().ne(["."]),
         built,
         skipped,
         suite,
@@ -3559,6 +4084,100 @@ fn print_summary(selection: &Selection, modules: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zip file of central directory entries alone, which is all `jar_entries` reads.
+    fn zip(entries: &[(&str, u32)]) -> Vec<u8> {
+        let mut directory = Vec::new();
+        for (name, crc) in entries {
+            let mut entry = [0u8; 46];
+            entry[..4].copy_from_slice(b"PK\x01\x02");
+            entry[16..20].copy_from_slice(&crc.to_le_bytes());
+            entry[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            directory.extend(entry);
+            directory.extend(name.as_bytes());
+        }
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        end[12..16].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+        [b"launch script".to_vec(), directory, end.to_vec()].concat()
+    }
+
+    #[test]
+    fn packaged_jars_count_without_project_classes_and_build_stamps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("impact.json"),
+            r#"{"tool":"maven","modules":{"a":[]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("a/target/classes/x")).unwrap();
+        fs::write(root.join("a/target/classes/x/Own.class"), "").unwrap();
+        let jar = root.join("a/target/a.jar");
+        let state = |entries: &[(&str, u32)]| {
+            fs::write(&jar, zip(entries)).unwrap();
+            recorded_hash(root, "jar:a/target/a.jar")
+        };
+        let base = state(&[("x/Own.class", 1), ("rates.txt", 2)]);
+        let stamp = "META-INF/maven/g/a/pom.properties";
+        assert_eq!(
+            base,
+            state(&[("x/Own.class", 9), (stamp, 3), ("rates.txt", 2)])
+        );
+        assert_ne!(base, state(&[("x/Own.class", 1), ("rates.txt", 3)]));
+        assert_ne!(base, state(&[("x/Own.class", 1)]));
+        // A class the build put there from elsewhere, such as a shaded library.
+        let shaded = [("x/Own.class", 1), ("rates.txt", 2), ("y/Shaded.class", 4)];
+        assert_ne!(base, state(&shaded));
+        fs::remove_file(&jar).unwrap();
+        assert_eq!(recorded_hash(root, "jar:a/target/a.jar"), "-");
+        assert_eq!(jar_entries(b"no zip file, but long enough"), None);
+    }
+
+    #[test]
+    fn modules_see_their_dependencies_and_shared_tests_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().canonicalize().unwrap();
+        for module in ["app", "lib", "base", "other"] {
+            fs::create_dir_all(root.join(module)).unwrap();
+        }
+        fs::write(
+            root.join("impact.json"),
+            r#"{"tool":"maven","shared_tests":["base"],
+                "modules":{"app":["lib"],"lib":["base"],"base":[],"other":["lib"]}}"#,
+        )
+        .unwrap();
+        let layout = Layout::read(root).unwrap();
+        let seen: Vec<String> = layout
+            .visible("app")
+            .into_iter()
+            .map(|(dir, _, _)| dir.strip_prefix(root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "app/target/classes",
+                "app/target/test-classes",
+                "base/target/classes",
+                "base/target/test-classes",
+                "lib/target/classes"
+            ]
+        );
+        let dir = |name: &str| root.join(name).display().to_string();
+        assert_eq!(layout.module(Some(&dir("lib"))).unwrap(), "lib");
+        assert!(layout.module(Some(&dir("."))).is_err());
+        assert!(layout.module(None).is_err());
+        let name = |module| {
+            record_path(root, module, "x.T")
+                .file_name()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(name("."), "x.T.json");
+        assert_ne!(name("a/b"), name("a%2Fb"));
+        assert_eq!(reported_class(&layout.config, "a/b:unit:x.T$N"), "a/b:x.T");
+    }
 
     #[test]
     fn external_agent_replacement_changes_the_no_build_key() {
@@ -3706,6 +4325,8 @@ mod tests {
         assert_eq!(relative(root, "/other/a.json"), None);
         assert_eq!(relative(root, "/ws/.sieve/records/x.json"), None);
         assert_eq!(relative(root, "/ws/target/surefire/tmp1"), None);
+        assert_eq!(relative(root, "/ws/a/b/target/surefire/tmp1"), None);
+        assert!(relative(root, "/ws/a/src/test/resources/target/surefire/x").is_some());
     }
 
     #[test]
@@ -3718,7 +4339,7 @@ mod tests {
         )
         .unwrap();
         // Before the first compilation, the conventional directories already count.
-        let before = outputs(root);
+        let before = Layout::read(root).unwrap().outputs();
         assert!(before.contains(&(root.join("build/classes/kotlin/main"), false)));
         assert!(before.contains(&(root.join("build/resources/test"), true)));
         for dir in [
@@ -3728,7 +4349,7 @@ mod tests {
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let after = outputs(root);
+        let after = Layout::read(root).unwrap().outputs();
         assert!(after.contains(&(root.join("build/classes/kotlin/integTest"), true)));
         assert!(after.contains(&(root.join("build/classes/java/generated"), false)));
         assert!(after.contains(&(root.join("build/resources/integTest"), true)));
@@ -3739,7 +4360,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            outputs(root),
+            Layout::read(root).unwrap().outputs(),
             [
                 (root.join("target/classes"), false),
                 (root.join("target/test-classes"), true)
@@ -3784,7 +4405,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"tool": "maven", "modules": {".": []}}))
                 .unwrap();
         let mut selection = config.all("test");
-        summarize(temp.path(), &mut selection).unwrap();
+        summarize(temp.path(), &mut selection, BTreeSet::new()).unwrap();
         assert_eq!(selection.reasons["a.UnitTest"], "Unchanged test record");
         assert_eq!(selection.reasons["a.FlowIT"], "Changed method: a/B#c()V");
         assert_eq!(selection.reasons["a.Base"], "No record");
@@ -3854,28 +4475,26 @@ mod tests {
                 .map(|(p, s)| (p.to_string(), s.to_string()))
                 .collect()
         };
-        let last = LastRun {
-            key: String::new(),
-            passed: true,
-            context: String::new(),
-            build: "b".into(),
-            tree: tree(&[
+        let run = |compiled: bool, build: &str, tree: BTreeMap<String, String>| LastRun {
+            compiled,
+            build: build.into(),
+            tree,
+            ..LastRun::default()
+        };
+        let last = run(
+            true,
+            "b",
+            tree(&[
                 ("src/A.java", "1:1"),
                 ("src/main/resources/api/x.yaml", "1:1"),
             ]),
-        };
+        );
         assert!(clean_reason(&config, None, &last.tree, "b").is_some());
         assert_eq!(clean_reason(&config, Some(&last), &last.tree, "b"), None);
-        let interrupted = LastRun {
-            passed: false,
-            key: String::new(),
-            context: String::new(),
-            build: last.build.clone(),
-            tree: last.tree.clone(),
-        };
+        let interrupted = run(false, "b", last.tree.clone());
         assert!(clean_reason(&config, Some(&interrupted), &last.tree, "b")
             .unwrap()
-            .contains("did not pass or finish"));
+            .contains("did not compile or finish"));
         assert!(clean_reason(&config, Some(&last), &last.tree, "c").is_some());
         let edited = tree(&[
             ("src/A.java", "2:2"),
@@ -3893,6 +4512,32 @@ mod tests {
         assert!(clean_reason(&config, Some(&last), &generated, "b")
             .unwrap()
             .contains("Generated"));
+
+        // `b` never compiled after `a`'s tests failed: its deleted file still needs `clean`.
+        let config: Config = serde_json::from_value(
+            serde_json::json!({"tool": "maven", "modules": {"a": [], "b": ["a"]}}),
+        )
+        .unwrap();
+        let old = tree(&[("a/src/A.java", "1:1"), ("b/src/B.java", "1:1")]);
+        let new = tree(&[("a/src/A.java", "2:2")]);
+        let last = run(true, "b", old.clone());
+        let only = |modules: &[&str]| modules.iter().map(|m| m.to_string()).collect();
+        let (kept, compiled) =
+            compiled_tree(&config, Some(&last), new.clone(), false, &only(&["a"]));
+        assert!(compiled);
+        assert_eq!(
+            kept,
+            tree(&[("a/src/A.java", "2:2"), ("b/src/B.java", "1:1")])
+        );
+        assert!(clean_reason(&config, Some(&run(true, "b", kept)), &new, "b").is_some());
+        let (none, one, all) = (only(&[]), only(&["a"]), only(&["a", "b"]));
+        let compiled =
+            |last, success, tested| compiled_tree(&config, last, new.clone(), success, tested);
+        assert_eq!(compiled(Some(&last), false, &all), (new.clone(), true));
+        assert_eq!(compiled(None, true, &none), (new.clone(), true));
+        // Compilation failed, or `b` is in an unknown state.
+        assert!(!compiled(Some(&last), false, &none).1);
+        assert!(!compiled(None, false, &one).1);
     }
 
     #[test]
@@ -3905,11 +4550,10 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "return a + b;").unwrap();
         let last = LastRun {
-            key: String::new(),
-            passed: true,
-            context: String::new(),
+            compiled: true,
             build: "b".into(),
             tree: tree(&config, temp.path()).unwrap(),
+            ..LastRun::default()
         };
         let metadata = fs::metadata(&source).unwrap();
         fs::write(&source, "return a - b;").unwrap();

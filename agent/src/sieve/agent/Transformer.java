@@ -50,7 +50,7 @@ final class Transformer implements ClassFileTransformer {
     private final Path workspace;
     private final Set<String> jdk;
     private final java.util.Map<String, List<Path>> locations = new java.util.concurrent.ConcurrentHashMap<>();
-    /** Code-source location to the library jar it is, or empty. */
+    /** Code-source location to the jar it is, or empty. */
     private final java.util.Map<String, String> jars = new java.util.concurrent.ConcurrentHashMap<>();
 
     Transformer(List<Path> outputs, Path workspace, Set<String> jdk) {
@@ -75,8 +75,161 @@ final class Transformer implements ClassFileTransformer {
         if (name == null) {
             return null;
         }
+        byte[] hooked;
+        try {
+            hooked = jdk.contains(name) ? bytes : frameworkHooks(name, bytes);
+        } catch (Throwable error) {
+            State.error(name + ": " + error);
+            return null;
+        }
+        byte[] probed = probes(name, domain, hooked);
+        return probed != null || hooked == bytes ? probed : hooked;
+    }
+
+    private static final String NOTIFIER = "org/junit/runner/notification/RunNotifier";
+
+    /**
+     * Adds the calls to {@link Runners} where Surefire and Gradle hand over test classes, and
+     * where JUnit 4 and TestNG run them. A method that ends with an exception leaves its class
+     * running, and {@link State#flush} then keeps no records.
+     */
+    private static byte[] frameworkHooks(String name, byte[] bytes) {
+        if (name.endsWith("/JUnitPlatformProvider") || name.contains("/junitplatform/JUnitPlatformTest")) {
+            Runners.platform = true;
+        }
+        boolean provider = name.startsWith("org/apache/maven/surefire/") && name.endsWith("Provider");
+        boolean handover = name.startsWith("org/apache/maven/surefire/") && name.endsWith("/util/TestsToRun");
+        boolean lazy = name.equals("org/apache/maven/surefire/booter/LazyTestsToRun");
+        boolean gradle = name.startsWith("org/gradle/api/internal/tasks/testing/SuiteTest");
+        boolean builder = name.equals("org/junit/runners/model/RunnerBuilder");
+        boolean testng = name.equals("org/testng/TestNG");
+        boolean junit = !name.equals("org/junit/internal/builders/IgnoredClassRunner") && mentions(bytes, NOTIFIER);
+        boolean node = name.equals("org/junit/platform/engine/support/hierarchical/NodeTestTask");
+        if (!node && (Runners.platform || !(provider || handover || lazy || gradle || builder || testng || junit))) {
+            return bytes;
+        }
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        String descriptor = "Lorg/junit/platform/engine/TestDescriptor;";
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            private boolean described;
+
+            @Override
+            public sieve.agent.asm.FieldVisitor visitField(int access, String field, String type, String signature, Object value) {
+                described |= field.equals("testDescriptor") && type.equals(descriptor);
+                return super.visitField(access, field, type, signature, value);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String type, String signature, String[] exceptions) {
+                MethodVisitor next = super.visitMethod(access, method, type, signature, exceptions);
+                // Without this hook, overlapping classes share all their evidence.
+                if (node && described && method.equals("execute") && type.equals("()V")) {
+                    return new Hook(next, code -> {
+                        code.visitVarInsn(Opcodes.ALOAD, 0);
+                        code.visitVarInsn(Opcodes.ALOAD, 0);
+                        code.visitFieldInsn(Opcodes.GETFIELD, name, "testDescriptor", descriptor);
+                        call(code, "nodeStarted", "(Ljava/lang/Object;Ljava/lang/Object;)V");
+                    }, code -> report(code, 0, "nodeFinished"));
+                }
+                if ((access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT)) != 0) {
+                    return next;
+                }
+                if (handover && method.equals("<init>") && type.equals("(Ljava/util/Set;)V")) {
+                    return new Hook(next, code -> {
+                        code.visitVarInsn(Opcodes.ALOAD, 1);
+                        call(code, "select", "(Ljava/util/Set;)Ljava/util/Set;");
+                        code.visitVarInsn(Opcodes.ASTORE, 1);
+                    }, code -> { });
+                }
+                if (lazy && method.equals("iterator") && type.equals("()Ljava/util/Iterator;")) {
+                    return new Hook(next, code -> { }, code -> call(code, "remaining", "(Ljava/util/Iterator;)Ljava/util/Iterator;"));
+                }
+                if (provider && method.equals("invoke") && type.startsWith("(Ljava/lang/Object;)")
+                        || gradle && method.equals("stop") && type.equals("()V")) {
+                    return new Hook(next, code -> { }, code -> call(code, "flush", "()V"));
+                }
+                if (gradle && method.startsWith("processTest")) {
+                    return new Hook(next, code -> {
+                        Label run = new Label();
+                        code.visitVarInsn(Opcodes.ALOAD, 1);
+                        call(code, "drop", "(Ljava/lang/Object;)Z");
+                        code.visitJumpInsn(Opcodes.IFEQ, run);
+                        code.visitInsn(Opcodes.RETURN);
+                        code.visitLabel(run);
+                        code.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                    }, code -> { });
+                }
+                if (testng && method.equals("run") && type.equals("()V")) {
+                    return new Hook(next, code -> report(code, 0, "testng"), code -> { });
+                }
+                if (junit && method.startsWith("fireTest") && type.equals("(Lorg/junit/runner/notification/Failure;)V")) {
+                    return new Hook(next, code -> report(code, 1, "failure"), code -> { });
+                }
+                int slot = junit && method.equals("run") && type.equals("(L" + NOTIFIER + ";)V") ? 0
+                        : builder && method.equals("safeRunnerForClass") ? 1 : -1;
+                return slot < 0 ? next : new Hook(next, code -> report(code, slot, "started"), code -> report(code, slot, "finished"));
+            }
+        }, 0);
+        return writer.toByteArray();
+    }
+
+    private static void report(MethodVisitor code, int slot, String hook) {
+        code.visitVarInsn(Opcodes.ALOAD, slot);
+        call(code, hook, "(Ljava/lang/Object;)V");
+    }
+
+    private static void call(MethodVisitor code, String hook, String type) {
+        code.visitMethodInsn(Opcodes.INVOKESTATIC, PROBE, hook, type, false);
+    }
+
+    /** Whether the class file holds {@code text}, as a name in its constant pool would. */
+    private static boolean mentions(byte[] bytes, String text) {
+        byte[] wanted = text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        for (int at = 0; at <= bytes.length - wanted.length; at++) {
+            int same = 0;
+            while (same < wanted.length && bytes[at + same] == wanted[same]) {
+                same++;
+            }
+            if (same == wanted.length) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Inserts code at the start of a method and before each of its normal returns. */
+    private static final class Hook extends MethodVisitor {
+        private final java.util.function.Consumer<MethodVisitor> before;
+        private final java.util.function.Consumer<MethodVisitor> after;
+
+        Hook(MethodVisitor next, java.util.function.Consumer<MethodVisitor> before, java.util.function.Consumer<MethodVisitor> after) {
+            super(Opcodes.ASM9, next);
+            this.before = before;
+            this.after = after;
+        }
+
+        @Override
+        public void visitCode() {
+            super.visitCode();
+            before.accept(mv);
+        }
+
+        @Override
+        public void visitInsn(int opcode) {
+            if (opcode >= Opcodes.IRETURN && opcode <= Opcodes.RETURN) {
+                after.accept(mv);
+            }
+            super.visitInsn(opcode);
+        }
+    }
+
+    private byte[] probes(String name, ProtectionDomain domain, byte[] bytes) {
         boolean creation = name.equals(SINGLETONS) || name.equals(FACTORY_BEANS);
         try {
+            if (name.equals("java/util/concurrent/ForkJoinTask")) {
+                return taskHooks(bytes);
+            }
             if (jdk.contains(name)) {
                 return fileProbes(bytes);
             }
@@ -116,7 +269,10 @@ final class Transformer implements ClassFileTransformer {
         }
     }
 
-    /** The real path of the jar outside the workspace a class was loaded from, or empty. */
+    /**
+     * The real path of the jar a class was loaded from, or empty. Inside the workspace, that
+     * is a class without project output: a proxy, or one a build shaded into its jar.
+     */
     private String jar(ProtectionDomain domain) {
         CodeSource source = domain == null ? null : domain.getCodeSource();
         URL location = source == null ? null : source.getLocation();
@@ -126,7 +282,7 @@ final class Transformer implements ClassFileTransformer {
         return jars.computeIfAbsent(location.toString(), key -> {
             try {
                 Path path = real(Path.of(location.toURI()));
-                boolean library = path.getFileName().toString().endsWith(".jar") && !path.startsWith(workspace);
+                boolean library = path.getFileName().toString().endsWith(".jar") && !path.startsWith(workspace.resolve(".sieve"));
                 return library ? path.toString() : "";
             } catch (java.net.URISyntaxException | RuntimeException error) {
                 return "";
@@ -335,6 +491,24 @@ final class Transformer implements ClassFileTransformer {
      * Reports the {@code File}, {@code String}, or {@code Path} that a method opens, lists, or
      * probes: the first parameter, or the {@code File} or {@code ZipFile} itself.
      */
+    /** Brackets the one method that runs a fork/join task; it catches what the task throws. */
+    private static byte[] taskHooks(byte[] bytes) {
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String type, String signature, String[] exceptions) {
+                MethodVisitor next = super.visitMethod(access, method, type, signature, exceptions);
+                if (!method.equals("doExec") || !type.startsWith("()")) {
+                    return next;
+                }
+                Probe.tasks = true;
+                return new Hook(next, code -> call(code, "taskStarted", "()V"), code -> call(code, "taskFinished", "()V"));
+            }
+        }, 0);
+        return writer.toByteArray();
+    }
+
     private static byte[] fileProbes(byte[] bytes) {
         return prepend(bytes, (code, owner, access, method, descriptor) -> {
             int slot = slot(owner, access, method, descriptor);

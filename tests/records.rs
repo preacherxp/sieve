@@ -119,6 +119,9 @@ impl Project {
             .unwrap();
         let value = serde_json::from_slice(&fs::read(&selection).unwrap_or_default())
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+        // Shown only when the test fails.
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         (output.status.code().unwrap(), value, self.starts() - before)
     }
 
@@ -305,6 +308,362 @@ fn test_methods_keep_ambiguous_classes_together() {
     }
 }
 
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_modules_keep_their_own_records() {
+    module_records(Project::of("projects/maven"));
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_modules_keep_their_own_records() {
+    let p = Project::gradle("projects/gradle");
+    p.edit(
+        "build.gradle",
+        "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }",
+        "",
+    );
+    // Kotlin may not have a target for the newest JDK yet.
+    let properties = p.root().join("gradle.properties");
+    let text = fs::read_to_string(&properties).unwrap();
+    fs::write(
+        properties,
+        text + "\nkotlin.jvm.target.validation.mode=warning\n",
+    )
+    .unwrap();
+    module_records(p);
+}
+
+/// `checkout` depends on `pricing`; `runtime` stands alone.
+fn module_records(p: Project) {
+    let root = p.root();
+    // The same class name in two modules, and a resource that crosses the module boundary
+    // inside `pricing`'s jar.
+    let same = |module: &str, call: &str| {
+        write(
+            &root,
+            &format!("{module}/src/test/java/example/SameTest.java"),
+            format!(
+                "package example;\nimport org.junit.jupiter.api.Test;\n\
+                 class SameTest {{ @Test void same() {{ {call} }} }}\n"
+            ),
+        );
+    };
+    same("pricing", "new CurrencyLabel().label();");
+    same("checkout", "new LegacyReceipt().text();");
+    write(&root, "pricing/src/main/resources/rates.txt", "one\n");
+    write(
+        &root,
+        "checkout/src/test/java/example/RatesTest.java",
+        r#"package example;
+        import org.junit.jupiter.api.*;
+        class RatesTest {
+            @Test void rates() throws Exception {
+                try (var in = TaxRules.class.getResourceAsStream("/rates.txt")) {
+                    Assertions.assertEquals("one", new String(in.readAllBytes()).trim());
+                }
+            }
+        }"#,
+    );
+    // Unreached modules are known only from an up-to-date module graph.
+    let wrapper = p.temp.path().join("tool-counting");
+    let mut refresh = p.command(&["refresh", "--workspace", root.to_str().unwrap()]);
+    refresh.args(["--executable", wrapper.to_str().unwrap()]);
+    if std::env::var_os("IMPACT_OFFLINE").is_some() {
+        refresh.args(["--", if p.gradle { "--offline" } else { "-o" }]);
+    }
+    let output = refresh.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    commit(&root, "more tests");
+    let reason = |selection: &Value| selection["reason"].as_str().unwrap().to_owned();
+    let run = |label: &str| {
+        let (code, selection, starts) = p.run_with(&["--records"], &[]);
+        let tests: BTreeSet<String> = selection["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().replace("example.", ""))
+            // Starts a context by itself, which records do not follow: runs in every build.
+            .filter(|t| t != "runtime:SpringWiringIT")
+            .collect();
+        eprintln!("{label}: {tests:?}");
+        (code, tests, starts, selection)
+    };
+    let check = |label: &str, expected: &[&str]| {
+        let (code, tests, _, selection) = run(label);
+        assert_eq!(code, 0, "{label}: {selection:#}");
+        assert_eq!(tests, set(expected), "{label}: {selection:#}");
+        selection
+    };
+    let (code, all, _, first) = run("first run");
+    assert_eq!(code, 0, "{first:#}");
+    for test in ["pricing:SameTest", "checkout:SameTest", "runtime:AsyncIT"] {
+        assert!(all.contains(test), "{test}: {first:#}");
+    }
+    let total = all.len() + 1;
+    assert_eq!(first["summary"]["classes_total"], total, "{first:#}");
+    assert_eq!(run("no change").2, 0);
+
+    p.edit(
+        "pricing/src/main/java/example/CurrencyLabel.java",
+        "\"EUR\"",
+        "\"E\" + \"UR\".toString()",
+    );
+    let label = check(
+        "used only in its own module",
+        &["pricing:CurrencyLabelTest", "pricing:SameTest"],
+    );
+    assert_eq!(label["summary"]["classes_total"], total, "{label:#}");
+
+    p.edit(
+        "checkout/src/main/java/example/LegacyReceipt.java",
+        "\"receipt\"",
+        "\"rec\" + \"eipt\".toString()",
+    );
+    let leaf = check(
+        "the other module's class of the same name",
+        &["checkout:ReceiptTest", "checkout:SameTest"],
+    );
+    assert!(reason(&leaf).contains("no test JVM for"), "{leaf:#}");
+    assert_eq!(leaf["summary"]["classes_total"], total, "{leaf:#}");
+
+    p.edit(
+        "pricing/src/main/java/example/TaxRules.java",
+        "return 20;",
+        "int rate = 20; return rate;",
+    );
+    let across = check(
+        "used across modules",
+        &[
+            "checkout:CheckoutTest",
+            "checkout:ParameterizedCheckoutTest",
+            "pricing:KotlinPriceFormatterTest",
+            "pricing:PriceCalculatorTest",
+            "pricing:PriceOutcomeTest",
+            "pricing:PriceQuoteTest",
+            "pricing:TaxRulesTest",
+        ],
+    );
+    assert!(across["reasons"]["checkout:example.CheckoutTest"]
+        .as_str()
+        .unwrap()
+        .contains("example/TaxRules#percent()I"));
+
+    // A dependent module's failure is found, and stays selected until it passes.
+    p.edit("pricing/src/main/resources/rates.txt", "one", "two");
+    let (code, tests, _, broken) = run("a resource in the dependency's jar");
+    assert_ne!(code, 0, "{broken:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{broken:#}");
+    let (code, tests, _, broken) = run("the failure repeats");
+    assert_ne!(code, 0, "{broken:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{broken:#}");
+    p.edit("pricing/src/main/resources/rates.txt", "two", "one");
+    let (code, tests, _, fixed) = run("the resource is back");
+    assert_eq!(code, 0, "{fixed:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{fixed:#}");
+    assert!(!tests.contains("pricing:TaxRulesTest"), "{fixed:#}");
+    // Failed tests ran on compiled classes, so nothing calls for a clean build.
+    assert!(!reason(&fixed).contains("clean:"), "{fixed:#}");
+
+    // Without the edge in `impact.json`, code from `pricing` cannot be followed.
+    let config = root.join("impact.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value["modules"]["checkout"] = serde_json::json!([]);
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    for label in ["missing edge", "missing edge again"] {
+        p.edit(
+            "checkout/src/main/java/example/LegacyReceipt.java",
+            "\"rec\"",
+            "\"\" + \"rec\"",
+        );
+        let (code, tests, _, selection) = run(label);
+        assert_eq!(code, 0, "{label}: {selection:#}");
+        assert!(tests.contains("checkout:CheckoutTest"), "{selection:#}");
+        assert!(
+            selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("sieve refresh"),
+            "{selection:#}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_junit4_classes_have_records() {
+    let p = Project::of("projects/junit4");
+    without_the_platform(&p, &[]);
+    // Surefire feeds several forks one class at a time.
+    without_the_platform(&p, &["-DforkCount=2"]);
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_junit4_classes_have_records_in_parallel() {
+    let p = Project::of("projects/junit4");
+    // The provider for JUnit 4.7+ builds every runner before it runs the first.
+    let extra = [
+        "-Dparallel=classes",
+        "-DthreadCount=1",
+        "-DperCoreThreadCount=false",
+    ];
+    without_the_platform(&p, &extra);
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_junit4_classes_have_records() {
+    without_the_platform(&Project::gradle("projects/junit4"), &[]);
+}
+
+/// Test classes that run without the JUnit Platform: observed, selected, and rerun after a
+/// failure. `TableTest` uses the calculator only while its runner is built.
+fn without_the_platform(p: &Project, extra: &[&str]) {
+    let run = |label: &str| {
+        let (code, selection, starts) = p.run_with(&["--records"], extra);
+        let tests = names(&selection["tests"]);
+        assert!(
+            !selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("without Sieve"),
+            "{label}: {selection:#}"
+        );
+        (code, tests, starts, selection)
+    };
+    let all = set(&[
+        "AdditionTest",
+        "OldStyleTest",
+        "SubtractionTest",
+        "TableTest",
+        "WordsTest",
+    ]);
+    let (code, tests, _, first) = run("first run");
+    assert_eq!((code, tests), (0, all), "{first:#}");
+    assert_eq!(run("no change").2, 0);
+
+    let calculator = "src/main/java/example/Calculator.java";
+    p.edit(calculator, "a + b", "b + a");
+    let (code, tests, _, edited) = run("an edit");
+    assert_eq!(
+        (code, tests),
+        (0, set(&["AdditionTest", "TableTest"])),
+        "{edited:#}"
+    );
+
+    p.edit("src/main/java/example/Words.java", "\" \"", "\"-\"");
+    let words = set(&["OldStyleTest", "WordsTest"]);
+    let (code, tests, _, broken) = run("a failure");
+    assert_eq!((code, tests), (1, words.clone()), "{broken:#}");
+    let (code, tests, _, broken) = run("the failure repeats");
+    assert_eq!((code, tests), (1, words.clone()), "{broken:#}");
+    p.edit("src/main/java/example/Words.java", "\"-\"", "\" \"");
+    let (code, tests, _, fixed) = run("the fix");
+    assert_eq!((code, tests), (0, words), "{fixed:#}");
+    p.edit(calculator, "b + a", "a + b");
+    assert_eq!(run("the calculator as it was").0, 0);
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_testng_classes_have_records() {
+    let p = Project::of("projects/junit4");
+    p.edit(
+        "pom.xml",
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        "<groupId>org.testng</groupId><artifactId>testng</artifactId><version>7.11.0</version>",
+    );
+    testng(p);
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_testng_classes_have_records() {
+    let p = Project::gradle("projects/junit4");
+    p.edit(
+        "build.gradle",
+        "'junit:junit:4.13.2' }",
+        "'org.testng:testng:7.11.0' }\ntest { useTestNG(); jvmArgs = ['-Dassigned=true'] }",
+    );
+    testng(p);
+}
+
+fn testng(p: Project) {
+    let root = p.root();
+    fs::remove_dir_all(root.join("src/test")).unwrap();
+    let class = |name: &str, body: &str| {
+        write(
+            &root,
+            &format!("src/test/java/example/{name}.java"),
+            format!(
+                "package example;\nimport static org.testng.Assert.assertEquals;\n\
+                 import org.testng.annotations.*;\npublic class {name} {{\n{body}\n}}\n"
+            ),
+        );
+    };
+    class(
+        "AdditionTest",
+        "@Test public void adds() { assertEquals(new Calculator().add(1, 2), 3); }",
+    );
+    class(
+        "SubtractionTest",
+        "private int result;\n\
+         @BeforeClass public void prepare() { result = new Calculator().subtract(3, 2); }\n\
+         @Test public void subtracts() { assertEquals(result, 1); }",
+    );
+    class(
+        "WordsTest",
+        "@DataProvider public Object[][] words() { return new Object[][] {{Words.join(\"a\", \"b\")}}; }\n\
+         @Test(dataProvider = \"words\") public void joins(String joined) { assertEquals(joined, \"a b\"); }",
+    );
+    // Dropping it would take the preparation from the classes that rely on it.
+    class(
+        "SuiteTest",
+        "static boolean ready;\n@BeforeSuite public void prepare() { ready = true; }\n\
+         @Test public void runs() {}",
+    );
+    class(
+        "ReadyTest",
+        "@Test public void ready() { assertEquals(SuiteTest.ready, true); }",
+    );
+    commit(&root, "TestNG");
+    let check = |label: &str, exit: i32, expected: &[&str]| {
+        let (code, selection, _) = p.run_with(&["--records"], &[]);
+        assert_eq!(code, exit, "{label}: {selection:#}");
+        assert_eq!(
+            names(&selection["tests"]),
+            set(expected),
+            "{label}: {selection:#}"
+        );
+        assert!(
+            !selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("without Sieve"),
+            "{label}: {selection:#}"
+        );
+    };
+    check(
+        "first run",
+        0,
+        &[
+            "AdditionTest",
+            "ReadyTest",
+            "SubtractionTest",
+            "SuiteTest",
+            "WordsTest",
+        ],
+    );
+    p.edit("src/main/java/example/Calculator.java", "a + b", "b + a");
+    check("an edit", 0, &["AdditionTest", "SuiteTest"]);
+    p.edit("src/main/java/example/Words.java", "\" \"", "\"-\"");
+    check("a failure", 1, &["SuiteTest", "WordsTest"]);
+    check("the failure repeats", 1, &["SuiteTest", "WordsTest"]);
+    p.edit("src/main/java/example/Words.java", "\"-\"", "\" \"");
+    check("the fix", 0, &["SuiteTest", "WordsTest"]);
+}
+
 const ALL: &[&str] = &[
     "AdditionTest",
     "ComposedGreetingTest",
@@ -430,6 +789,8 @@ public class Service {
     public static int first() { return 1; }
     public static int second() { return 2; }
     public static int independent() { return 3; }
+    public static int onlyFirst() { return 4; }
+    public static int onlySecond() { return 5; }
 }
 "#,
     );
@@ -445,11 +806,16 @@ public class Service {
 package example;
 class Rendezvous {
     static final java.util.concurrent.CyclicBarrier both = new java.util.concurrent.CyclicBarrier(2);
-    static void meet() throws Exception { both.await(15, java.util.concurrent.TimeUnit.SECONDS); }
+    static void meet() throws Exception { both.await(5, java.util.concurrent.TimeUnit.SECONDS); }
 }
 "#,
     );
-    for (name, method, value) in [("FirstTest", "first", 1), ("SecondTest", "second", 2)] {
+    // Each class calls one method itself and one through a pool, where the other class's
+    // waiting thread may run it.
+    for (name, method, value, own) in [
+        ("FirstTest", "first", 1, "onlyFirst() - 3"),
+        ("SecondTest", "second", 2, "onlySecond() - 3"),
+    ] {
         write(
             &p.root(),
             &format!("src/test/java/example/{name}.java"),
@@ -461,6 +827,15 @@ class {name} {{
         Rendezvous.meet();
         int actual = java.util.concurrent.CompletableFuture.supplyAsync(Service::{method}).join();
         org.junit.jupiter.api.Assertions.assertEquals({value}, actual);
+        org.junit.jupiter.api.Assertions.assertEquals({value}, Service.{own});
+        // Observing a thread must not keep it, and with it its class loader, alive.
+        Thread worker = new Thread(Service::{method});
+        var reachable = new java.lang.ref.WeakReference<>(worker);
+        worker.start();
+        worker.join();
+        worker = null;
+        for (int i = 0; i < 50 && reachable.get() != null; i++) {{ System.gc(); Thread.sleep(20); }}
+        org.junit.jupiter.api.Assertions.assertNull(reachable.get());
         Rendezvous.meet();
     }}
 }}
@@ -485,7 +860,10 @@ class IndependentTest {
         "first parallel run",
         &["FirstTest", "SecondTest", "IndependentTest"],
     );
-    for name in ["FirstTest", "SecondTest"] {
+    for (name, own, other) in [
+        ("FirstTest", "onlyFirst", "onlySecond"),
+        ("SecondTest", "onlySecond", "onlyFirst"),
+    ] {
         let record: Value = serde_json::from_slice(
             &fs::read(p.root().join(format!(".sieve/records/example.{name}.json"))).unwrap(),
         )
@@ -493,7 +871,24 @@ class IndependentTest {
         for method in ["example/Service#first()I", "example/Service#second()I"] {
             assert!(record["methods"].get(method).is_some(), "{record:#}");
         }
+        let used = |method: &str| {
+            let key = format!("example/Service#{method}()I");
+            record["methods"].get(key).is_some()
+        };
+        assert!(used(own) && !used(other), "{record:#}");
     }
+    p.edit(
+        "src/main/java/example/Service.java",
+        "return 5;",
+        "int value = 5; return value;",
+    );
+    // The barrier needs both classes, so this only looks at the choice.
+    let (_, precise, _) = p.run(&[]);
+    assert_eq!(
+        names(&precise["tests"]),
+        set(&["SecondTest"]),
+        "{precise:#}"
+    );
     p.edit(
         "src/main/java/example/Service.java",
         "return 1;",
@@ -516,6 +911,77 @@ class IndependentTest {
         names(&failed["tests"]),
         set(&["FirstTest", "SecondTest"]),
         "{failed:#}"
+    );
+}
+
+/// The stored record of a test class in the package `example`.
+fn record(p: &Project, test: &str) -> Value {
+    let path = p.root().join(format!(".sieve/records/example.{test}.json"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// A subclass runs the `@Nested` tests of its base class, which JUnit reports as the base's.
+#[test]
+#[ignore = "requires Java 17+ and Maven with the single-module fixture's dependencies"]
+fn records_tell_parallel_subclasses_with_inherited_nested_tests_apart() {
+    let p = Project::of("projects/single-maven");
+    fs::remove_dir_all(p.root().join("src")).unwrap();
+    write(
+        &p.root(),
+        "impact.json",
+        r#"{"tool":"maven","modules":{".":[]},"records":true}"#,
+    );
+    write(
+        &p.root(),
+        "src/test/resources/junit-platform.properties",
+        "junit.jupiter.execution.parallel.enabled=true\njunit.jupiter.execution.parallel.mode.default=concurrent\n",
+    );
+    let class = |dir: &str, name: &str, body: &str| {
+        write(
+            &p.root(),
+            &format!("src/{dir}/java/example/{name}.java"),
+            format!("package example;\nimport org.junit.jupiter.api.*;\n{body}\n"),
+        );
+    };
+    write(
+        &p.root(),
+        "src/main/java/example/Shapes.java",
+        "package example;\npublic class Shapes {\n\
+         public static int circle() { return 1; }\n\
+         public static int square() { return 1; }\n\
+         public static int line() { return 0; }\n}\n",
+    );
+    class(
+        "test",
+        "ShapeTest",
+        "abstract class ShapeTest {\nabstract int value();\n\
+         @Test void own() { Assertions.assertNotNull(this); }\n\
+         @Nested class Inherited { @Test void positive() { Assertions.assertTrue(value() > 0); } }\n}",
+    );
+    let shape = |name: &str, method: &str| {
+        class(
+            "test",
+            name,
+            &format!(
+                "class {name} extends ShapeTest {{ int value() {{ return Shapes.{method}(); }} }}"
+            ),
+        );
+    };
+    shape("CircleTest", "circle");
+    shape("SquareTest", "square");
+    p.expect("first run", &["ShapeTest", "CircleTest", "SquareTest"]);
+    assert_eq!(p.run(&[]).2, 0, "no change");
+    let circle = record(&p, "CircleTest");
+    let circle = circle["methods"].as_object().unwrap();
+    assert!(circle.contains_key("example/Shapes#circle()I"));
+    assert!(!circle.contains_key("example/Shapes#square()I"));
+    // A new subclass with a failing inherited test, while the base class is unchanged.
+    shape("LineTest", "line");
+    let (code, selection, _) = p.run(&[]);
+    assert_ne!(code, 0, "{selection:#}");
+    assert!(
+        names(&selection["tests"]).contains("LineTest"),
+        "{selection:#}"
     );
 }
 

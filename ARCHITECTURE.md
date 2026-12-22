@@ -12,7 +12,7 @@ A browsable version with diagrams lives in [site/guide.html](site/guide.html).
 |---|---|---|---|---|
 | Module-level | `select`/`run` with `impact.json` | Git diff + declared module graph | Modules | `src/main.rs` |
 | Class-level | `"class_level": true`, mode `MODULES` | Compiled bytecode of the revision | Test classes | `src/classes.rs`, `src/generated.rs` |
-| Local mode | `run --records` or `"records": true`, single-module Maven or Gradle | Per-test runtime records from earlier runs | Test classes, optionally Jupiter methods | `src/records.rs`, `agent/` |
+| Local mode | `run --records` or `"records": true`, Maven or Gradle | Per-test runtime records from earlier runs | Test classes, optionally Jupiter methods | `src/records.rs`, `agent/` |
 
 Module selection is the default, including single-module projects. Class selection is
 always opt-in. A configured `run` without a base selects `ALL` unless local mode was
@@ -130,9 +130,16 @@ sieve run --records                         (records::run)
         │   Probe/Bucket  bootstrap-loaded sinks: hits per test class / context startup / rest
         │   Filter        JUnit PostDiscoveryFilter ── exec ──▶ sieve decide  → classes to drop
         │   Listener      attributes hits to the running top-level class, records outcomes
+        │   Runners       the same for JUnit 4 and TestNG without the JUnit Platform
+        │   Nodes         which class each thread tests, while classes overlap (ADR 0008)
         │   spring/*      ContextHook, ContextUse, BootRun: context startup counts for its users
-        └── State at JVM exit ── exec ──▶ sieve record  → .sieve/records/<Test>.json
+        └── State at JVM exit ── exec ──▶ sieve record  → .sieve/records/<module>:<Test>.json
 ```
+
+Records are kept per module and test class. `Layout` (`src/records.rs`) resolves which
+output directories a module's test JVM may see from `impact.json`; a class from any other
+module discards the evidence. Modules that no change reaches start no test JVM: the Maven
+extension or `-Pimpact.modules` skips their tests.
 
 `decide` drops a test class when its record passed and nothing it depends on changed: the
 test class, JDK, build inputs, invocation, JVM properties and arguments, declared environment inputs
@@ -181,7 +188,7 @@ independent. Undeclared environment inputs, external services, floating image ta
 dependency jars changed without a build-input change still need full-suite validation.
 
 The agent is compiled by `build.rs` against `agent/stubs` (JUnit Platform and Spring API
-stubs), in two layers: `Boot` for Java 8, everything else for Java 17. `Transformer` uses
+stubs; JUnit 4 and TestNG through reflection), in two layers: `Boot` for Java 8, everything else for Java 17. `Transformer` uses
 a vendored ASM relocated to `sieve.agent.asm` (`agent/asm`, ADR 0003). Both jars are embedded with `include_bytes!`; building with
 `--no-default-features` omits them and local mode.
 

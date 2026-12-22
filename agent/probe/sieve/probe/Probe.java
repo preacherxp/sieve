@@ -13,6 +13,85 @@ public final class Probe {
 
     public static volatile Bucket current = UNATTRIBUTED;
 
+    /** As {@link #current}: test classes overlap, and each thread has its own bucket. */
+    public static final Bucket PER_THREAD = new Bucket();
+
+    /** The bucket of the test class whose test this thread runs. */
+    private static final ThreadLocal<Bucket> OWNER = new ThreadLocal<>();
+
+    private record Slot(Thread thread, Bucket owner) {}
+
+    /**
+     * Copies of {@link #OWNER}, faster to read. Only a thread writes its own, and only while it
+     * has an owner: a table that kept other threads would keep their class loaders too.
+     */
+    private static final Slot[] SLOTS = new Slot[1024];
+
+    public static Bucket owner() {
+        Thread thread = Thread.currentThread();
+        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        Slot slot = SLOTS[at];
+        if (slot != null && slot.thread == thread) {
+            return slot.owner;
+        }
+        Bucket owner = OWNER.get();
+        if (owner != null) {
+            SLOTS[at] = new Slot(thread, owner);
+        }
+        return owner;
+    }
+
+    public static void own(Bucket bucket) {
+        OWNER.set(bucket);
+        Thread thread = Thread.currentThread();
+        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        Slot slot = SLOTS[at];
+        if (bucket != null) {
+            SLOTS[at] = new Slot(thread, bucket);
+        } else if (slot != null && slot.thread == thread) {
+            SLOTS[at] = null;
+        }
+    }
+
+    /** Fork/join tasks report themselves, so that a waiting thread's help is not its own work. */
+    public static volatile boolean tasks;
+
+    /** Per thread, the owners that the fork/join tasks in progress set aside. */
+    private static final ThreadLocal<java.util.ArrayDeque<Object>> ASIDE =
+            ThreadLocal.withInitial(java.util.ArrayDeque::new);
+
+    /** A thread runs any queued task while it waits for one: whose work it is, is unknown. */
+    public static void taskStarted() {
+        Bucket owner = owner();
+        ASIDE.get().push(owner == null ? NOTHING : owner);
+        if (owner != null) {
+            own(null);
+        }
+    }
+
+    public static void taskFinished() {
+        Object owner = ASIDE.get().poll();
+        Bucket previous = owner instanceof Bucket bucket ? bucket : null;
+        if (owner() != previous) {
+            own(previous);
+        }
+    }
+
+    /** Counts singleton creations, whose work moves to their context's bucket. */
+    public static volatile int singletons;
+
+    /** Work of threads without an owner, which counts for all overlapping classes. */
+    public static volatile Bucket unowned = UNATTRIBUTED;
+
+    private static Bucket bucket() {
+        Bucket bucket = current;
+        if (bucket != PER_THREAD) {
+            return bucket;
+        }
+        bucket = owner();
+        return bucket != null ? bucket : unowned;
+    }
+
     /** Absolute workspace path ending in a separator; file reads elsewhere are ignored. */
     public static volatile String root;
 
@@ -21,6 +100,17 @@ public final class Probe {
 
     /** Set when a read may have gone unrecorded; the run then keeps no records. */
     public static volatile boolean failed;
+
+    /** What went wrong first, for the message. */
+    public static volatile String problem = "";
+
+    private static void failed(Throwable error) {
+        if (!failed) {
+            StackTraceElement[] trace = error.getStackTrace();
+            problem = error + (trace.length > 0 ? " at " + trace[0] : "");
+        }
+        failed = true;
+    }
 
     /** Each Spring context owns the initialization of the singletons its factory creates. */
     private static final java.util.Map<Object, Bucket> SINGLETONS = new java.util.WeakHashMap<>();
@@ -39,13 +129,75 @@ public final class Probe {
         root = absolute.endsWith(File.separator) ? absolute : absolute + File.separator;
     }
 
+    /** Set by the agent; the methods below pass on what test frameworks do. */
+    public static volatile Hooks hooks;
+
+    private static void hook(java.util.function.Consumer<Hooks> call) {
+        Hooks hooks = Probe.hooks;
+        try {
+            if (hooks != null) {
+                call.accept(hooks);
+            }
+        } catch (Throwable error) {
+            failed(error);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static java.util.Set<?> select(java.util.Set<?> classes) {
+        Object[] kept = {classes};
+        hook(hooks -> kept[0] = hooks.select((java.util.Set<Object>) classes));
+        return (java.util.Set<?>) kept[0];
+    }
+
+    @SuppressWarnings("unchecked")
+    public static java.util.Iterator<?> remaining(java.util.Iterator<?> classes) {
+        Object[] kept = {classes};
+        hook(hooks -> kept[0] = hooks.remaining((java.util.Iterator<Object>) classes));
+        return (java.util.Iterator<?>) kept[0];
+    }
+
+    public static boolean drop(Object definition) {
+        boolean[] drop = {false};
+        hook(hooks -> drop[0] = hooks.drop(definition));
+        return drop[0];
+    }
+
+    public static void started(Object runner) {
+        hook(hooks -> hooks.started(runner));
+    }
+
+    public static void finished(Object runner) {
+        hook(hooks -> hooks.finished(runner));
+    }
+
+    public static void nodeStarted(Object task, Object descriptor) {
+        hook(hooks -> hooks.nodeStarted(task, descriptor));
+    }
+
+    public static void nodeFinished(Object task) {
+        hook(hooks -> hooks.nodeFinished(task));
+    }
+
+    public static void failure(Object failure) {
+        hook(hooks -> hooks.failed(failure));
+    }
+
+    public static void testng(Object testng) {
+        hook(hooks -> hooks.testng(testng));
+    }
+
+    public static void flush() {
+        hook(Hooks::flush);
+    }
+
     public static void hit(int id) {
-        current.hit(id);
+        bucket().hit(id);
     }
 
     // Library use is class-wide, including the Gradle worker's own background traffic.
     public static void library(int id) {
-        current.markHit(id);
+        bucket().markHit(id);
     }
 
     public static void context(Object factory, Bucket bucket) {
@@ -67,12 +219,13 @@ public final class Probe {
             synchronized (SINGLETONS) {
                 Bucket bucket = SINGLETONS.get(factory);
                 if (bucket != null) {
+                    singletons++;
                     current = bucket;
                     set = bucket;
                 }
             }
         } catch (Throwable error) {
-            failed = true;
+            failed(error);
         } finally {
             SET.get().push(set);
         }
@@ -90,7 +243,7 @@ public final class Probe {
                 current = previous;
             }
         } catch (Throwable error) {
-            failed = true;
+            failed(error);
         }
     }
 
@@ -105,9 +258,9 @@ public final class Probe {
                 }
             }
             String descriptor = java.lang.invoke.MethodType.methodType(method.getReturnType(), method.getParameterTypes()).descriptorString();
-            current.invocation(method.getDeclaringClass().getName().replace('.', '/') + "#" + method.getName() + descriptor);
+            bucket().invocation(method.getDeclaringClass().getName().replace('.', '/') + "#" + method.getName() + descriptor);
         } catch (Throwable error) {
-            failed = true;
+            failed(error);
         }
     }
 
@@ -123,7 +276,7 @@ public final class Probe {
     /** Marks listed directories in the recorded paths. */
     public static final String LISTED = "ls:";
 
-    /** Marks a library jar, in method names and recorded paths. */
+    /** Marks a jar, in method names and recorded paths. */
     public static final String JAR = "jar:";
 
     /** Counts for every test class: a jar whose use cannot be attributed. */
@@ -131,24 +284,18 @@ public final class Probe {
         UNATTRIBUTED.hit(id);
     }
 
-    /**
-     * Entries of a jar outside the workspace were read, as class bytes or resources. Jars the
-     * build packaged inside the workspace are project code.
-     */
+    /** Entries of a jar were read, as class bytes or resources. */
     public static void jar(Object target) {
-        String root = Probe.root;
         if (root == null || !(target instanceof java.util.zip.ZipFile zip)) {
             return;
         }
         try {
             String path = zip.getName();
-            String real = realRoot;
-            boolean inside = path.startsWith(root) || real != null && path.startsWith(real);
-            if (path.endsWith(".jar") && !inside) {
-                current.file(JAR + path);
+            if (path.endsWith(".jar")) {
+                bucket().file(JAR + path);
             }
         } catch (Throwable error) {
-            failed = true;
+            failed(error);
         }
     }
 
@@ -171,14 +318,17 @@ public final class Probe {
             } else {
                 return;
             }
+            if (path == null) {
+                return; // A mock: the JDK cannot open it either.
+            }
             String real = realRoot;
             boolean inside = path.startsWith(root) || real != null && path.startsWith(real);
             if (inside && !path.endsWith(".class")) {
-                current.file(kind + path);
+                bucket().file(kind + path);
             }
         } catch (Throwable error) {
             // A probe must never change the behavior of the code it observes.
-            failed = true;
+            failed(error);
         }
     }
 }

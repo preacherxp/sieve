@@ -5,9 +5,20 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import org.gradle.api.artifacts.FileCollectionDependency
 import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.testing.Test
+import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.util.GradleVersion
+
+/** Unlike an added `jvmArgs` value, a provider survives a build script that assigns them. */
+class SieveAgent implements CommandLineArgumentProvider {
+    @Input
+    List<String> arguments
+
+    @Override
+    Iterable<String> asArguments() { arguments }
+}
 
 // Observation executes requested tests, including plugin tests, instead of restoring XML.
 gradle.beforeProject { p ->
@@ -43,7 +54,11 @@ gradle.beforeProject { p ->
     def agent = p.providers.gradleProperty('impact.agent').orNull
     p.tasks.withType(Test).configureEach { task ->
         if (agent != null) {
-            task.jvmArgs(agent)
+            task.jvmArgumentProviders.add(new SieveAgent(arguments: [agent, "-Dsieve.module=${p.projectDir}".toString()]))
+            // Gradle 9 fails a task whose tests the agent dropped, taking it for misconfigured.
+            if (task.hasProperty('failOnNoDiscoveredTests')) {
+                task.failOnNoDiscoveredTests = false
+            }
         }
         if (!enabled) {
             task.enabled = false

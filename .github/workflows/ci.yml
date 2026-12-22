@@ -204,7 +204,7 @@ jobs:
       fail-fast: false
       matrix:
         # Every test runs in exactly one shard; see scripts/ci-records-shard.sh.
-        shard: [walks, selection, rest]
+        shard: [walks, selection, projects, rest]
     steps:
       - uses: actions/checkout@v4
         with:
