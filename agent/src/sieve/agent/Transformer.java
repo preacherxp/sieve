@@ -82,7 +82,7 @@ final class Transformer implements ClassFileTransformer {
             State.error(name + ": " + error);
             return null;
         }
-        byte[] probed = probes(name, domain, hooked);
+        byte[] probed = State.evidence() ? probes(name, domain, hooked) : null;
         return probed != null || hooked == bytes ? probed : hooked;
     }
 

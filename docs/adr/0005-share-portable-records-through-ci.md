@@ -10,6 +10,7 @@ Records must not depend on the machine that produced them. With `--ci`, the invo
 
 ## Consequences
 
+- Only `--ci --full` records. A pull request's records would be thrown away, and recording slows suites of many tiny methods, so `--ci` alone selects and runs the tests without probes.
 - The default branch keeps running the full suite. A failure that a pull request's selection misses fails at merge, never silently.
 - Branch-scoped caches keep pull requests from overwriting the default branch's records. A pull request can still only influence its own runs.
 - Runners must share the JDK and operating system family; another JDK reruns everything (`JDK changed`).

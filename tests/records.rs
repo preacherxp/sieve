@@ -2762,6 +2762,36 @@ fn ci_records_hold_in_another_checkout_with_other_tool_locations() {
         "{summary:#}"
     );
 
+    // It selects without recording: only a full run refreshes the shared records.
+    let stored = |project: &Project, test: &str| -> Value {
+        let path = format!(".sieve/records/example.{test}.json");
+        serde_json::from_slice(&fs::read(project.root().join(path)).unwrap()).unwrap()
+    };
+    for test in ["AdditionTest", "FormatterTest"] {
+        assert_eq!(stored(&pull, test), stored(&main, test), "{test}");
+    }
+    let reason = selected["reason"].as_str().unwrap();
+    assert!(reason.contains("records left as restored"), "{reason}");
+    // A failure is remembered, so that undoing the edit does not hide it.
+    pull.edit(
+        "src/main/java/example/Calculator.java",
+        "return sum;",
+        "return sum + 1;",
+    );
+    let (code, red, _) = pull.run_in(&[("PATH", &path)], &["--ci"], &[]);
+    assert_eq!(code, 1, "{red:#}");
+    assert_eq!(names(&red["tests"]), set(&["AdditionTest"]), "{red:#}");
+    assert_eq!(stored(&pull, "AdditionTest")["passed"], false);
+    pull.edit(
+        "src/main/java/example/Calculator.java",
+        "int sum = a + b;\n        return sum + 1;",
+        "return a + b;",
+    );
+    let (code, green, _) = pull.run_in(&[("PATH", &path)], &["--ci"], &[]);
+    assert_eq!(code, 0, "{green:#}");
+    assert_eq!(names(&green["tests"]), set(&["AdditionTest"]), "{green:#}");
+    assert_eq!(green["reasons"]["example.AdditionTest"], "Failed last time");
+
     // Without --ci the same records name the machine-specific inputs that differ.
     let local = Project::new();
     for name in ["records", "contexts"] {

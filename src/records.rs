@@ -97,6 +97,9 @@ struct Raw {
     /// When the test JVM started, in epoch milliseconds.
     #[serde(default)]
     started: u64,
+    /// False when the run only selected: what ran and failed is known, not what it used.
+    #[serde(default = "yes")]
+    evidence: bool,
     parallel: bool,
     /// Agents that tell the evidence of overlapping test classes apart, or share it.
     #[serde(default)]
@@ -114,6 +117,10 @@ struct Raw {
     #[serde(default)]
     packaged: Vec<String>,
     tests: Vec<RawTest>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -1132,6 +1139,20 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     if !raw.selection_note.is_empty() {
         summary.notes.push(raw.selection_note.clone());
     }
+    if !raw.evidence {
+        for error in &raw.errors {
+            summary.notes.push(format!("Agent error: {error}"));
+        }
+        // Records stay as restored, except that a failed test must run again.
+        for test in raw.tests.iter().filter(|t| !t.passed) {
+            let path = record_path(&dir, module, &test.name);
+            if let Some(mut record) = read_json::<Record>(&path) {
+                record.passed = false;
+                write_json(&path, &record)?;
+            }
+        }
+        return write_summary(&dir, &raw_path, &raw.session, &summary);
+    }
     if context.is_empty() {
         summary
             .notes
@@ -1336,14 +1357,19 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     }
     jars.save()?;
     collect_garbage(&dir)?;
+    write_summary(&dir, &raw_path, &raw.session, &summary)
+}
+
+/// Leaves what a test JVM ran for the `run` that started it.
+fn write_summary(dir: &Path, raw_path: &Path, session: &str, summary: &Summary) -> Result<u8> {
     let name = raw_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("raw")
         .replacen("raw", "summary", 1);
-    let run = run_dir(&dir, &raw.session);
+    let run = run_dir(dir, session);
     fs::create_dir_all(&run)?;
-    write_json(&run.join(format!("{name}.json")), &summary)?;
+    write_json(&run.join(format!("{name}.json")), summary)?;
     Ok(0)
 }
 
@@ -2901,6 +2927,7 @@ fn agent_option(
     config: &Config,
     portable: bool,
     test_methods: bool,
+    evidence: bool,
 ) -> Result<String> {
     let jar = agent_jar()?;
     let exe = env::current_exe()?.canonicalize()?;
@@ -2926,6 +2953,7 @@ fn agent_option(
         ),
         ("portable", portable.to_string()),
         ("test_methods", test_methods.to_string()),
+        ("evidence", evidence.to_string()),
     ] {
         // Properties files treat backslashes as escapes.
         props += &format!("{key}={}\n", value.replace('\\', "\\\\"));
@@ -2987,7 +3015,7 @@ pub fn env_command(args: Vec<String>) -> Result<u8> {
         // A plain Maven launch has no previously validated wrapper invocation. Its absent
         // records must run even when the caller supplies a green Git base.
         java_options(&agent_option(
-            &workspace, &dir, "select", None, "", "", &config, false, false
+            &workspace, &dir, "select", None, "", "", &config, false, false, true
         )?)
     );
     Ok(0)
@@ -3844,6 +3872,8 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         }
         _ => BTreeSet::new(),
     };
+    // Only full `--ci` runs refresh the shared records; the others would record for nobody.
+    let evidence = !ci || full;
     let option = agent_option(
         workspace,
         &dir,
@@ -3854,6 +3884,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         config,
         ci,
         levers.enabled("test-methods"),
+        evidence,
     )?;
     let run_dir = dir.join("run");
     fs::remove_dir_all(&run_dir)?;
@@ -3942,7 +3973,9 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
             );
         }
     }
-    if !reliable {
+    if !evidence {
+        selection.reason = format!("{}; records left as restored", selection.reason);
+    } else if !reliable {
         selection.reason = format!(
             "{}; incomplete runtime evidence; no-build shortcut disabled",
             selection.reason

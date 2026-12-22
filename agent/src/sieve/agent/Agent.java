@@ -66,6 +66,9 @@ public final class Agent {
         State.configure(Path.of(workspace), sieve, options);
         Probe.hooks = new Runners();
         instrumentation.addTransformer(transformer, true);
+        if (!State.evidence()) {
+            return; // Only selection: the tests run without probes.
+        }
         try {
             instrumentation.retransformClasses(jdk.toArray(Class<?>[]::new));
         } catch (Throwable error) {

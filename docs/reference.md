@@ -912,8 +912,11 @@ local Maven repository, home, JDK, and temporary directories become placeholders
 test class path still names every dependency jar, and the host's identity (`user.name`,
 `os.version`, library paths, proxy hosts) is left out. Records from `--ci` and plain local
 runs never match each other. `--ci --full` runs every test and refreshes this experimental
-record set. These mechanics do not remove local mode's assumptions about independent
-tests, observed execution paths, or undeclared external inputs.
+record set. `--ci` alone only selects: it adds no method or file probes, so the tests run at
+their usual speed, and it leaves the records as restored, except that a failed test runs
+again next time. Without records it runs every test and keeps none. These mechanics do not
+remove local mode's assumptions about independent tests, observed execution paths, or
+undeclared external inputs.
 
 A checkout that restores only the records has no earlier run to compare with, so it starts a
 test JVM for every module, including those that no change reaches.

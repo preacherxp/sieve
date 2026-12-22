@@ -289,6 +289,11 @@ final class State {
         return workspace != null && !mode.equals("off");
     }
 
+    /** Whether this run keeps records; without them it only selects, and nothing is probed. */
+    static boolean evidence() {
+        return !"false".equals(options.getProperty("evidence"));
+    }
+
     static boolean testMethods() {
         return "true".equals(options.getProperty("test_methods"));
     }
@@ -639,7 +644,7 @@ final class State {
         if (Probe.failed) {
             errors.add(("a probe failed while observing test execution " + Probe.problem).trim());
         }
-        if (INSTRUMENTED.get() == 0 && !RUNS.isEmpty()) {
+        if (evidence() && INSTRUMENTED.get() == 0 && !RUNS.isEmpty()) {
             // Tests ran, yet no project class was probed: the output directories did not match.
             errors.add("no project class was instrumented");
         }
@@ -648,6 +653,7 @@ final class State {
         out.append(",\"session\":");
         string(out, session);
         out.append(",\"started\":").append(STARTED);
+        out.append(",\"evidence\":").append(evidence());
         out.append(",\"parallel\":").append(parallel);
         out.append(",\"parallel_safe\":true");
         out.append(",\"selection_note\":");
