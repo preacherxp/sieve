@@ -562,6 +562,12 @@ mod tests {
             r#"<testsuite name="a.ListenerTest" time="1,005.5" tests="1" skipped="0"><testcase name="x" classname="a.ListenerTest"/><testcase name="y" classname="Display name"></testcase><testcase name="z" classname="Display name"><skipped/></testcase></testsuite>"#,
         )
         .unwrap();
+        // A TestNG run is one suite, whatever its classes.
+        fs::write(
+            reports.join("TEST-TestSuite.xml"),
+            r#"<testsuite name="TestSuite" time="9" tests="2" skipped="0"><testcase name="x" classname="a.One" time="1.5"/><testcase name="y" classname="a.Two" time="2"/></testsuite>"#,
+        )
+        .unwrap();
         // Gradle writes nested classes to their own reports.
         let gradle = temp.path().join("build/test-results/test");
         fs::create_dir_all(&gradle).unwrap();
@@ -583,6 +589,8 @@ mod tests {
                 seconds: 1005.5
             }
         );
+        assert_eq!(maven["a.One"].seconds, 1.5);
+        assert!(!maven.contains_key("TestSuite"));
         let gradle = reports::class_costs(temp.path(), "gradle", false).unwrap();
         assert_eq!(
             gradle["a.Outer"],

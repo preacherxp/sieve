@@ -535,6 +535,26 @@ struct Current {
     resources: String,
     /// Modification time of the newest class file.
     newest: SystemTime,
+    /// Classes with TestNG methods that prepare or create other classes' tests.
+    suite_wide: BTreeSet<String>,
+    /// Some TestNG test needs the tests of a group, which any class may hold.
+    grouped: bool,
+}
+
+/// TestNG annotations whose methods reach beyond the class declaring them.
+const SUITE_WIDE: &[&str] = &[
+    "BeforeSuite",
+    "AfterSuite",
+    "BeforeTest",
+    "AfterTest",
+    "BeforeGroups",
+    "AfterGroups",
+    "Factory",
+];
+
+/// Whether a class file's constant pool holds `text`.
+fn mentions(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
 /// Build inputs: the workspace's, and the parent POMs it inherits from outside it.
@@ -629,6 +649,15 @@ impl Current {
                         .into());
                     }
                     current.own.push(own);
+                    if mentions(&bytes, "Lorg/testng/annotations/") {
+                        current.grouped |= mentions(&bytes, "dependsOnGroups");
+                        if SUITE_WIDE
+                            .iter()
+                            .any(|a| mentions(&bytes, &format!("Lorg/testng/annotations/{a};")))
+                        {
+                            current.suite_wide.insert(class.name.clone());
+                        }
+                    }
                     current
                         .index
                         .insert(class.name.clone(), current.classes.len());
@@ -655,6 +684,8 @@ impl Current {
             build: build_inputs(workspace)?,
             resources: String::new(),
             newest: SystemTime::UNIX_EPOCH,
+            suite_wide: BTreeSet::new(),
+            grouped: false,
         };
         let mut resources = Vec::new();
         for (dir, test, own) in layout.visible(module) {
@@ -725,6 +756,18 @@ impl Current {
             .filter(|c| c.test && !c.annotation && !c.abstract_ && !c.name.contains('$'))
             .map(|c| c.name.replace('/', "."))
             .collect()
+    }
+
+    /// Whether dropping a TestNG class could change what the others see or run.
+    fn shapes_suite(&self, test: &str) -> bool {
+        let mut pending = vec![test.replace('.', "/")];
+        while let Some(name) = pending.pop() {
+            if self.grouped || self.suite_wide.contains(&name) {
+                return true;
+            }
+            pending.extend(self.class(&name).into_iter().flat_map(|c| c.supers.clone()));
+        }
+        false
     }
 
     fn context_test(&self, test: &str) -> bool {
@@ -2633,6 +2676,13 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
             reasons.insert(test.clone(), "Always run: matched must_run policy".into());
             continue;
         }
+        if decider.current.shapes_suite(test) {
+            reasons.insert(
+                test.clone(),
+                "Always run: TestNG setup, factory or group shared between classes".into(),
+            );
+            continue;
+        }
         if broken {
             // Test hook: a selector that drops everything, which planted bugs must catch.
             skip.insert(test.clone());
@@ -3840,6 +3890,100 @@ fn print_summary(selection: &Selection, modules: usize) {
 mod tests {
     use super::*;
 
+    /// A zip file of central directory entries alone, which is all `jar_entries` reads.
+    fn zip(entries: &[(&str, u32)]) -> Vec<u8> {
+        let mut directory = Vec::new();
+        for (name, crc) in entries {
+            let mut entry = [0u8; 46];
+            entry[..4].copy_from_slice(b"PK\x01\x02");
+            entry[16..20].copy_from_slice(&crc.to_le_bytes());
+            entry[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            directory.extend(entry);
+            directory.extend(name.as_bytes());
+        }
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        end[12..16].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+        [b"launch script".to_vec(), directory, end.to_vec()].concat()
+    }
+
+    #[test]
+    fn packaged_jars_count_without_project_classes_and_build_stamps() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("impact.json"),
+            r#"{"tool":"maven","modules":{"a":[]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("a/target/classes/x")).unwrap();
+        fs::write(root.join("a/target/classes/x/Own.class"), "").unwrap();
+        let jar = root.join("a/target/a.jar");
+        let state = |entries: &[(&str, u32)]| {
+            fs::write(&jar, zip(entries)).unwrap();
+            recorded_hash(root, "jar:a/target/a.jar")
+        };
+        let base = state(&[("x/Own.class", 1), ("rates.txt", 2)]);
+        let stamp = "META-INF/maven/g/a/pom.properties";
+        assert_eq!(
+            base,
+            state(&[("x/Own.class", 9), (stamp, 3), ("rates.txt", 2)])
+        );
+        assert_ne!(base, state(&[("x/Own.class", 1), ("rates.txt", 3)]));
+        assert_ne!(base, state(&[("x/Own.class", 1)]));
+        // A class the build put there from elsewhere, such as a shaded library.
+        let shaded = [("x/Own.class", 1), ("rates.txt", 2), ("y/Shaded.class", 4)];
+        assert_ne!(base, state(&shaded));
+        fs::remove_file(&jar).unwrap();
+        assert_eq!(recorded_hash(root, "jar:a/target/a.jar"), "-");
+        assert_eq!(jar_entries(b"no zip file, but long enough"), None);
+    }
+
+    #[test]
+    fn modules_see_their_dependencies_and_shared_tests_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().canonicalize().unwrap();
+        for module in ["app", "lib", "base", "other"] {
+            fs::create_dir_all(root.join(module)).unwrap();
+        }
+        fs::write(
+            root.join("impact.json"),
+            r#"{"tool":"maven","shared_tests":["base"],
+                "modules":{"app":["lib"],"lib":["base"],"base":[],"other":["lib"]}}"#,
+        )
+        .unwrap();
+        let layout = Layout::read(root).unwrap();
+        let seen: Vec<String> = layout
+            .visible("app")
+            .into_iter()
+            .map(|(dir, _, _)| dir.strip_prefix(root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "app/target/classes",
+                "app/target/test-classes",
+                "base/target/classes",
+                "base/target/test-classes",
+                "lib/target/classes"
+            ]
+        );
+        let dir = |name: &str| root.join(name).display().to_string();
+        assert_eq!(layout.module(Some(&dir("lib"))).unwrap(), "lib");
+        assert!(layout.module(Some(&dir("."))).is_err());
+        assert!(layout.module(None).is_err());
+        let name = |module| {
+            record_path(root, module, "x.T")
+                .file_name()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(name("."), "x.T.json");
+        assert_ne!(name("a/b"), name("a%2Fb"));
+        assert_eq!(reported_class(&layout.config, "a/b:unit:x.T$N"), "a/b:x.T");
+    }
+
     #[test]
     fn external_agent_replacement_changes_the_no_build_key() {
         let temp = tempfile::tempdir().unwrap();
@@ -3986,6 +4130,8 @@ mod tests {
         assert_eq!(relative(root, "/other/a.json"), None);
         assert_eq!(relative(root, "/ws/.sieve/records/x.json"), None);
         assert_eq!(relative(root, "/ws/target/surefire/tmp1"), None);
+        assert_eq!(relative(root, "/ws/a/b/target/surefire/tmp1"), None);
+        assert!(relative(root, "/ws/a/src/test/resources/target/surefire/x").is_some());
     }
 
     #[test]

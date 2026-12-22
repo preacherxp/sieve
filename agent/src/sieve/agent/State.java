@@ -385,6 +385,16 @@ final class State {
         }
     }
 
+    /** A failure without the platform's test tree: any class running now may have caused it. */
+    static synchronized void failedRunning(String name) {
+        if (name != null || ACTIVE.isEmpty()) {
+            failed(name);
+        }
+        for (String running : ACTIVE.keySet()) {
+            RUNS.get(running).failed = true;
+        }
+    }
+
     /** Startups in progress: a Spring Boot run brackets the context it creates. */
     private static final java.util.ArrayDeque<Bucket> STARTING = new java.util.ArrayDeque<>();
     /** Buckets of Boot runs, which end when Boot reports the run ready or failed. */
@@ -508,7 +518,7 @@ final class State {
         }
         List<String> errors = new ArrayList<>(ERRORS);
         if (Probe.failed) {
-            errors.add("a probe failed while observing test execution");
+            errors.add(("a probe failed while observing test execution " + Probe.problem).trim());
         }
         if (INSTRUMENTED.get() == 0 && !RUNS.isEmpty()) {
             // Tests ran, yet no project class was probed: the output directories did not match.

@@ -22,6 +22,9 @@ public final class Probe {
     /** Set when a read may have gone unrecorded; the run then keeps no records. */
     public static volatile boolean failed;
 
+    /** What went wrong in a test framework hook, for the message. */
+    public static volatile String problem = "";
+
     /** Each Spring context owns the initialization of the singletons its factory creates. */
     private static final java.util.Map<Object, Bucket> SINGLETONS = new java.util.WeakHashMap<>();
 
@@ -37,6 +40,61 @@ public final class Probe {
         }
         realRoot = real.endsWith(File.separator) ? real : real + File.separator;
         root = absolute.endsWith(File.separator) ? absolute : absolute + File.separator;
+    }
+
+    /** Set by the agent; the methods below pass on what test frameworks do. */
+    public static volatile Hooks hooks;
+
+    private static void hook(java.util.function.Consumer<Hooks> call) {
+        Hooks hooks = Probe.hooks;
+        try {
+            if (hooks != null) {
+                call.accept(hooks);
+            }
+        } catch (Throwable error) {
+            problem = String.valueOf(error);
+            failed = true;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static java.util.Set<?> select(java.util.Set<?> classes) {
+        Object[] kept = {classes};
+        hook(hooks -> kept[0] = hooks.select((java.util.Set<Object>) classes));
+        return (java.util.Set<?>) kept[0];
+    }
+
+    @SuppressWarnings("unchecked")
+    public static java.util.Iterator<?> remaining(java.util.Iterator<?> classes) {
+        Object[] kept = {classes};
+        hook(hooks -> kept[0] = hooks.remaining((java.util.Iterator<Object>) classes));
+        return (java.util.Iterator<?>) kept[0];
+    }
+
+    public static boolean drop(Object definition) {
+        boolean[] drop = {false};
+        hook(hooks -> drop[0] = hooks.drop(definition));
+        return drop[0];
+    }
+
+    public static void started(Object runner) {
+        hook(hooks -> hooks.started(runner));
+    }
+
+    public static void finished(Object runner) {
+        hook(hooks -> hooks.finished(runner));
+    }
+
+    public static void failure(Object failure) {
+        hook(hooks -> hooks.failed(failure));
+    }
+
+    public static void testng(Object testng) {
+        hook(hooks -> hooks.testng(testng));
+    }
+
+    public static void flush() {
+        hook(Hooks::flush);
     }
 
     public static void hit(int id) {

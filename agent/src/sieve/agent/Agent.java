@@ -64,6 +64,7 @@ public final class Agent {
         }
         ClassFileTransformer transformer = new Transformer(outputs, Path.of(workspace), names);
         State.configure(Path.of(workspace), sieve, options);
+        Probe.hooks = new Runners();
         instrumentation.addTransformer(transformer, true);
         try {
             instrumentation.retransformClasses(jdk.toArray(Class<?>[]::new));

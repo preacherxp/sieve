@@ -467,6 +467,181 @@ fn module_records(p: Project) {
     }
 }
 
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_junit4_classes_have_records() {
+    let p = Project::of("projects/junit4");
+    without_the_platform(&p, &[]);
+    // Surefire feeds several forks one class at a time.
+    without_the_platform(&p, &["-DforkCount=2"]);
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_junit4_classes_have_records_in_parallel() {
+    let p = Project::of("projects/junit4");
+    // The provider for JUnit 4.7+ builds every runner before it runs the first.
+    let extra = [
+        "-Dparallel=classes",
+        "-DthreadCount=1",
+        "-DperCoreThreadCount=false",
+    ];
+    without_the_platform(&p, &extra);
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_junit4_classes_have_records() {
+    without_the_platform(&Project::gradle("projects/junit4"), &[]);
+}
+
+/// Test classes that run without the JUnit Platform: observed, selected, and rerun after a
+/// failure. `TableTest` uses the calculator only while its runner is built.
+fn without_the_platform(p: &Project, extra: &[&str]) {
+    let run = |label: &str| {
+        let (code, selection, starts) = p.run_with(&["--records"], extra);
+        let tests = names(&selection["tests"]);
+        assert!(
+            !selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("without Sieve"),
+            "{label}: {selection:#}"
+        );
+        (code, tests, starts, selection)
+    };
+    let all = set(&[
+        "AdditionTest",
+        "OldStyleTest",
+        "SubtractionTest",
+        "TableTest",
+        "WordsTest",
+    ]);
+    let (code, tests, _, first) = run("first run");
+    assert_eq!((code, tests), (0, all), "{first:#}");
+    assert_eq!(run("no change").2, 0);
+
+    let calculator = "src/main/java/example/Calculator.java";
+    p.edit(calculator, "a + b", "b + a");
+    let (code, tests, _, edited) = run("an edit");
+    assert_eq!(
+        (code, tests),
+        (0, set(&["AdditionTest", "TableTest"])),
+        "{edited:#}"
+    );
+
+    p.edit("src/main/java/example/Words.java", "\" \"", "\"-\"");
+    let words = set(&["OldStyleTest", "WordsTest"]);
+    let (code, tests, _, broken) = run("a failure");
+    assert_eq!((code, tests), (1, words.clone()), "{broken:#}");
+    let (code, tests, _, broken) = run("the failure repeats");
+    assert_eq!((code, tests), (1, words.clone()), "{broken:#}");
+    p.edit("src/main/java/example/Words.java", "\"-\"", "\" \"");
+    let (code, tests, _, fixed) = run("the fix");
+    assert_eq!((code, tests), (0, words), "{fixed:#}");
+    p.edit(calculator, "b + a", "a + b");
+    assert_eq!(run("the calculator as it was").0, 0);
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_testng_classes_have_records() {
+    let p = Project::of("projects/junit4");
+    p.edit(
+        "pom.xml",
+        "<groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>",
+        "<groupId>org.testng</groupId><artifactId>testng</artifactId><version>7.11.0</version>",
+    );
+    testng(p);
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_testng_classes_have_records() {
+    let p = Project::gradle("projects/junit4");
+    p.edit(
+        "build.gradle",
+        "'junit:junit:4.13.2' }",
+        "'org.testng:testng:7.11.0' }\ntest { useTestNG() }",
+    );
+    testng(p);
+}
+
+fn testng(p: Project) {
+    let root = p.root();
+    fs::remove_dir_all(root.join("src/test")).unwrap();
+    let class = |name: &str, body: &str| {
+        write(
+            &root,
+            &format!("src/test/java/example/{name}.java"),
+            format!(
+                "package example;\nimport static org.testng.Assert.assertEquals;\n\
+                 import org.testng.annotations.*;\npublic class {name} {{\n{body}\n}}\n"
+            ),
+        );
+    };
+    class(
+        "AdditionTest",
+        "@Test public void adds() { assertEquals(new Calculator().add(1, 2), 3); }",
+    );
+    class(
+        "SubtractionTest",
+        "private int result;\n\
+         @BeforeClass public void prepare() { result = new Calculator().subtract(3, 2); }\n\
+         @Test public void subtracts() { assertEquals(result, 1); }",
+    );
+    class(
+        "WordsTest",
+        "@DataProvider public Object[][] words() { return new Object[][] {{Words.join(\"a\", \"b\")}}; }\n\
+         @Test(dataProvider = \"words\") public void joins(String joined) { assertEquals(joined, \"a b\"); }",
+    );
+    // Dropping it would take the preparation from the classes that rely on it.
+    class(
+        "SuiteTest",
+        "static boolean ready;\n@BeforeSuite public void prepare() { ready = true; }\n\
+         @Test public void runs() {}",
+    );
+    class(
+        "ReadyTest",
+        "@Test public void ready() { assertEquals(SuiteTest.ready, true); }",
+    );
+    commit(&root, "TestNG");
+    let check = |label: &str, exit: i32, expected: &[&str]| {
+        let (code, selection, _) = p.run_with(&["--records"], &[]);
+        assert_eq!(code, exit, "{label}: {selection:#}");
+        assert_eq!(
+            names(&selection["tests"]),
+            set(expected),
+            "{label}: {selection:#}"
+        );
+        assert!(
+            !selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("without Sieve"),
+            "{label}: {selection:#}"
+        );
+    };
+    check(
+        "first run",
+        0,
+        &[
+            "AdditionTest",
+            "ReadyTest",
+            "SubtractionTest",
+            "SuiteTest",
+            "WordsTest",
+        ],
+    );
+    p.edit("src/main/java/example/Calculator.java", "a + b", "b + a");
+    check("an edit", 0, &["AdditionTest", "SuiteTest"]);
+    p.edit("src/main/java/example/Words.java", "\" \"", "\"-\"");
+    check("a failure", 1, &["SuiteTest", "WordsTest"]);
+    check("the failure repeats", 1, &["SuiteTest", "WordsTest"]);
+    p.edit("src/main/java/example/Words.java", "\"-\"", "\" \"");
+    check("the fix", 0, &["SuiteTest", "WordsTest"]);
+}
+
 const ALL: &[&str] = &[
     "AdditionTest",
     "ComposedGreetingTest",

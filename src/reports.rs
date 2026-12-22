@@ -261,14 +261,16 @@ pub(crate) fn class_costs(
     for (prefix, path) in report_files(workspace, tool)? {
         let mut reader = Reader::from_file(&path)?;
         let mut buffer = Vec::new();
-        let mut class = None;
-        let (mut cases, mut seconds) = (0, 0.0);
-        let (mut in_case, mut skipped) = (false, false);
+        let mut suite = None;
+        let mut seconds = 0.0;
+        // Per test case, unless skipped: its class and its own seconds.
+        let mut cases: Vec<(String, f64)> = Vec::new();
+        let mut in_case = false;
+        let top = |name: &str| name.split('$').next().unwrap_or(name).to_owned();
         loop {
-            match reader.read_event_into(&mut buffer)? {
-                Event::Start(tag) | Event::Empty(tag)
-                    if tag.name().as_ref() == b"testsuite" && class.is_none() =>
-                {
+            let event = reader.read_event_into(&mut buffer)?;
+            match &event {
+                Event::Start(tag) | Event::Empty(tag) => {
                     let attribute = |name: &[u8]| -> Result<String> {
                         Ok(match tag.try_get_attribute(name)? {
                             Some(value) => {
@@ -277,41 +279,52 @@ pub(crate) fn class_costs(
                             None => String::new(),
                         })
                     };
-                    let name = attribute(b"name")?;
-                    class = name.split('$').next().map(str::to_owned);
-                    seconds = attribute(b"time")?
-                        .replace(',', "")
-                        .parse::<f64>()
-                        .unwrap_or(0.0);
-                }
-                Event::Start(tag) if tag.name().as_ref() == b"testcase" => {
-                    (in_case, skipped) = (true, false);
-                }
-                Event::Empty(tag) if tag.name().as_ref() == b"testcase" => cases += 1,
-                Event::Start(tag) | Event::Empty(tag)
-                    if in_case && tag.name().as_ref() == b"skipped" =>
-                {
-                    skipped = true;
-                }
-                Event::End(tag) if tag.name().as_ref() == b"testcase" => {
-                    in_case = false;
-                    if !skipped {
-                        cases += 1;
+                    let time = || -> Result<f64> {
+                        let time = attribute(b"time")?.replace(',', "");
+                        Ok(time.parse::<f64>().unwrap_or(0.0))
+                    };
+                    match tag.name().as_ref() {
+                        b"testsuite" if suite.is_none() => {
+                            suite = Some(top(&attribute(b"name")?));
+                            seconds = time()?;
+                        }
+                        b"testcase" => {
+                            cases.push((top(&attribute(b"classname")?), time()?));
+                            in_case = matches!(event, Event::Start(_));
+                        }
+                        b"skipped" if in_case => {
+                            cases.pop();
+                            in_case = false;
+                        }
+                        _ => {}
                     }
                 }
+                Event::End(tag) if tag.name().as_ref() == b"testcase" => in_case = false,
                 Event::Eof => break,
                 _ => {}
             }
             buffer.clear();
         }
-        if let Some(mut class) = class.filter(|c| !c.is_empty()) {
-            let module = prefix.rsplit_once(':').map_or(".", |(module, _)| module);
-            if by_module && module != "." {
-                class = format!("{module}:{class}");
-            }
+        let Some(suite) = suite.filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let module = prefix.rsplit_once(':').map_or(".", |(module, _)| module);
+        let mut add = |class: String, cases: usize, seconds: f64| {
+            let class = match by_module && module != "." {
+                true => format!("{module}:{class}"),
+                false => class,
+            };
             let cost = costs.entry(class).or_default();
             cost.cases += cases;
             cost.seconds += seconds;
+        };
+        // Surefire reports a TestNG run as one suite named after no class.
+        if suite == "TestSuite" && cases.iter().any(|(class, _)| *class != suite) {
+            for (class, seconds) in cases {
+                add(class, 1, seconds);
+            }
+        } else {
+            add(suite, cases.len(), seconds);
         }
     }
     Ok(costs)
