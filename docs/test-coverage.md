@@ -360,52 +360,44 @@ build a docs-only run must clear the reports without rebuilding.
 `.github/workflows/upstream-projects.yml` builds 12 open-source projects at [pinned
 revisions](../fixtures/upstream/projects.json) every week. For each it undoes real bug
 fixes in production code only, runs the full suite and the class-level selection, and
-fails unless both report the same failing cases. With 0.5.0 on GitHub
-Actions, all **32 undone fixes were caught**, as with 0.4.0.
+fails unless both report the same failing cases. Then it runs local mode: a green
+`run --records`, followed by the same edit. With 0.6.0 on GitHub Actions, class level and
+local mode both caught all **32 undone fixes**. Sums over the fixes of each project:
 
-| Project | Adds | Selected / full cases |
-| --- | --- | ---: |
-| aeron-io/agrona | multi-module Gradle | 10,768 / 63,054 |
-| apache/casbin-jcasbin | TestNG on Maven | 1,866 / 2,304 |
-| PebbleTemplates/pebble | multi-module Maven, Spring | 3,390 / 3,597 |
-| cbeust/jcommander | TestNG on Gradle | 1,074 / 1,113 |
-| navikt/mock-oauth2-server | Kotlin on Gradle, HTTP servers | 1,441 / 1,494 |
-| HubSpot/jinjava | JUnit 4, reflection | 6,576 / 6,690 |
-| networknt/json-schema-validator | parameterized tests | 33,588 / 34,116 |
-| vavr-io/vavr | nested tests | 70,245 / 70,296 |
-| SkillPanel/jfairy | Spock | 671 / 2,101 |
-| mybatis/spring | Spring wiring | 213 / 213 |
-| datafaker-net/datafaker | reflection, resource data | 69,900 / 74,280 |
-| apache/commons-lang | large single module | 338,097 / 338,097 |
+| Project | Adds | Cases: local / class level / full | Seconds: local / class level / full |
+| --- | --- | ---: | ---: |
+| datafaker-net/datafaker | parallel classes, reflection, resource data | 7,877 / 69,900 / 74,280 | 59 / 78 / 86 |
+| HubSpot/jinjava | JUnit 4, reflection | 1,887 / 6,576 / 6,690 | 79 / 136 / 134 |
+| PebbleTemplates/pebble | multi-module Maven, Spring | 440 / 3,390 / 3,597 | 34 / 48 / 48 |
+| navikt/mock-oauth2-server | Kotlin on Gradle, HTTP servers | 393 / 1,441 / 1,494 | 66 / 121 / 125 |
+| SkillPanel/jfairy | Spock | 101 / 671 / 2,101 | 18 / 19 / 23 |
+| mybatis/spring | Spring wiring | 90 / 213 / 213 | 14 / 18 / 18 |
+| cbeust/jcommander | TestNG on Gradle | 540 / 1,074 / 1,113 | 7 / 8 / 8 |
+| apache/casbin-jcasbin | TestNG on Maven | 746 / 933 / 1,152 | 158 / 214 / 218 |
+| vavr-io/vavr | parallel classes, nested tests | 45,148 / 70,245 / 70,296 | 282 / 269 / 264 |
+| apache/commons-lang | large single module | 230,418 / 338,097 / 338,097 | 336 / 363 / 356 |
+| networknt/json-schema-validator | parameterized tests | 29,640 / 33,588 / 34,116 | 61 / 58 / 61 |
+| aeron-io/agrona | multi-module Gradle, parallel classes | 53,961 / 10,768 / 63,054 | 44 / 33 / 103 |
 
-Counts add up the undone fixes of each project. Outside agrona, jfairy and jcasbin,
-selection skipped little: these fixes sit in code most tests reach. Only agrona saved much
-time (105 s down to 34 s). 0.4.0 ran every case of jfairy and datafaker, whose Groovy
-tests and native-image metadata name production classes. Two projects still run whole:
-mybatis/spring wires the changed class in a Spring XML file, and `java.policy` in
-commons-lang names test classes in comments.
+The seconds come from one shared runner each, without repetition; the full and class-level
+runs also clean, local mode does not. A failing run stops at the first broken module.
+
+Where local mode saves little:
+
+- vavr and commons-lang: some of the fixes change code that most tests execute. Recording
+  also slows vavr's loops over tiny methods: a run of all its tests takes about 1.6 times as long.
+- json-schema-validator: its largest suites contain tests with unmet assumptions, which count
+  as failed and always run.
+- agrona: a JUnit 4 suite of 17,900 generated cases from a library runs every time, as no
+  probed method shows which class it tests.
+
+Class level saves little where the fixes sit in code most tests reach. mybatis/spring wires
+the changed class in a Spring XML file, and `java.policy` in commons-lang names test classes
+in comments, so both run whole.
 
 The unmodified baselines run with `--observe`, which must read every report. The comparison
-ignores object addresses in test names, and does not cover test order.
-
-The nine projects whose only module is the repository root also run local mode: a green
-`run --records`, then the same edit. The job fails if local mode misses a failure. It caught
-all **23 fixes** it ran on. Sums per project, after the hashing and Git property fixes:
-
-| Project | Fixes | Cases: local / class level / full | Seconds: local / class level / full |
-| --- | ---: | ---: | ---: |
-| navikt/mock-oauth2-server | 3 | 394 / 1,441 / 1,494 | 56 / 102 / 106 |
-| SkillPanel/jfairy | 1 | 101 / 671 / 2,101 | 18 / 19 / 22 |
-| mybatis/spring | 1 | 90 / 213 / 213 | 11 / 15 / 15 |
-| apache/commons-lang | 3 | 230,418 / 338,097 / 338,097 | 192 / 226 / 224 |
-| networknt/json-schema-validator | 3 | 28,735 / 33,588 / 34,116 | 79 / 78 / 79 |
-| datafaker-net/datafaker | 3 | 74,274 / 69,900 / 74,280 | 170 / 91 / 96 |
-| HubSpot/jinjava, casbin-jcasbin, jcommander | 9 | 10,107 / 9,516 / 10,107 | 325 / 303 / 305 |
-
-The last row runs JUnit 4 or TestNG, which the agent does not observe, so every test runs.
-datafaker runs its test classes in parallel: overlapping classes share their evidence, so
-any edit reruns nearly all of them, and recording costs about 25 s per run. The seconds
-come from one shared runner each, without repetition, and the full runs also clean.
+ignores object addresses in test names and TestNG's second copy of its reports, and does not
+cover test order.
 
 ### JVM suite review (2026-12-15)
 

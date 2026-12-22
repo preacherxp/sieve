@@ -440,6 +440,24 @@ Seconds, totals per commit kind; the 2026-10-01 Sieve column is the walk above.
 
 One benchmark and one machine, built by the same author as the tool.
 
+## Local mode with parallel test classes (2026-12-22)
+
+A generated single-module Maven project: 350 JUnit Jupiter classes run concurrently, each
+calls 3 production classes, reads 5 resource files and sleeps 20 ms. Wall time of the
+whole command, median of three alternating rounds on macOS ARM64 with Maven 3.9.16 and
+JDK 22.0.2; the rounds differ by at most 0.2 s.
+
+| Command | 0.5.0 | 0.6.0 |
+| --- | ---: | ---: |
+| `mvn test`, without Sieve | 3.2 s | 3.2 s |
+| `sieve run --records`, first run | 11.6 s | 3.8 s |
+| the same after an edit to one method | 16.0 s, 350 classes | 2.9 s, 3 classes |
+| Size of `.sieve/` | 252 MB | 4.7 MB |
+
+0.5.0 stored the evidence of all overlapping classes with each of them. 0.6.0 attributes it by
+thread ([ADR 0008](adr/0008-attribute-evidence-to-modules-and-threads.md)). These tests do
+all their work on the test's own thread, which is the best case.
+
 ## JavaScript and TypeScript: Jest and Vitest replays (2026-10-08)
 
 `sieve replay --run` over the last 30 first-parent commits of two single-package projects

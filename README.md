@@ -13,7 +13,7 @@ Sieve is a Rust CLI for Java and Kotlin/JVM projects built with Maven or Gradle,
 ## Requirements
 
 - A Java or Kotlin/JVM project built with Maven or Gradle, or a JavaScript or TypeScript project tested with Jest or Vitest, in a Git repository
-- For local mode: a single-module Maven or Gradle project whose test JVM runs Java 17+
+- For local mode: a Maven or Gradle project tested with JUnit or TestNG, whose test JVM runs Java 17+
 - Linux x86_64 or arm64, or macOS on Apple silicon, for the prebuilt binary
 - Rust 1.92+ and a JDK 17+ `javac` (for the embedded agent) to build from source
 
@@ -31,7 +31,7 @@ From source:
 cargo install --git https://github.com/preacherxp/sieve --locked
 ```
 
-The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.5.0` to pin a release. See [what is new in 0.5.0](#new-in-050).
+The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.6.0` to pin a release. See [what is new in 0.6.0](#new-in-060).
 
 To update, run the same command again. To uninstall, delete `~/.local/bin/sieve` (or run `cargo uninstall sieve`) and `impact.json`. If `init` added `skipTests` properties to your POMs (v0.3.0 always did on Maven; later versions only for builds that load their own `maven.ext.class.path`), remove those too.
 
@@ -84,13 +84,13 @@ Three selection paths share one `Selection` type and one build runner:
 |---|---|---|---|---|
 | Module-level | default | Git diff + declared module graph | modules | multi-module CI |
 | Class-level | `"class_level": true` | bytecode of the compiled revision | test classes | single-module CI, Spring apps |
-| Local mode | `run --records` | what each test executed and read last time | test classes; optionally Jupiter methods | developer machines |
+| Local mode | `run --records` | what each test executed and read last time | test classes; optionally Jupiter methods | developer machines, one module or many |
 
 **Module-level** follows the graph in `impact.json` and runs `verify -pl <selected> -am` (Maven, where the embedded extension skips the tests of the upstream modules `-am` adds) or `:<module>:check` (Gradle). A test-only change stays in its module unless another module uses its tests (`shared_tests`, found by `init`).
 
 **Class-level** reads the selected modules' class files inside the build, once they compile, and walks reverse references through constant pools, supertypes, string-named classes, and Kotlin inline maps. Changed DI components, recognised by their annotations or supertypes, select every context test; Spring Boot slices narrow that. A source whose only edits are comments, Javadoc or formatting changes no class. Anything it cannot map (deleted sources, resources, unreadable classes) falls back to the module selection.
 
-**Local mode** loads a Java agent into the test JVM. It records every project method and workspace file each test class touched, and on the next run drops classes whose records are unchanged. Spring wiring and `application.yml` keys are compared per member and per key, and a dependency bump reruns only the tests that ran code of the bumped jar, so most edits rerun only the tests that executed them.
+**Local mode** loads a Java agent into the test JVM. It records every project method and workspace file each test class touched, and on the next run drops classes whose records are unchanged. Spring wiring and `application.yml` keys are compared per member and per key, and a dependency bump reruns only the tests that ran code of the bumped jar, so most edits rerun only the tests that executed them. In a multi-module build an edit in a library reruns the tests of any module that ran it, and a module that no change reaches starts no test JVM. JUnit 4, JUnit Platform engines and TestNG are observed; test classes may run in parallel.
 
 For independent JUnit Jupiter tests, try `sieve run --records --with test-methods` before and after a production edit. After a passing run, Sieve can skip individual methods inside a selected class. [Eligibility and fallbacks](docs/reference.md#individual-test-methods).
 
@@ -116,17 +116,20 @@ Class-level selection picks test classes inside the build that runs them, betwee
 
 Full data, machines, and caveats: [docs/performance.md](docs/performance.md).
 
-## New in 0.5.0
+## New in 0.6.0
 
-- **Checked against real regressions, every week.** A workflow undoes 32 real bug fixes in 12 open-source projects, among them commons-lang, vavr, agrona and jinjava, and requires the selected run to fail the same test cases as the full run. 0.5.0 [catches all 32](docs/test-coverage.md#upstream-projects-2026-12-22).
-- **Tests may share a name.** Green builds with duplicate test names, common with dynamic and parameterized tests, made `--observe` exit with 1 and local mode and `replay` report an error. Four of the 12 projects have them.
-- **No false misses from object addresses.** `replay` treated `[1] Money@1b2c3d` as a different test in every run.
-- **Fewer full modules for lost annotations.** Removing `@Override`, `@Nullable`, a JUnit annotation or a Jackson property annotation no longer widens a class-level selection. Annotations a framework could discover a class by, and unknown ones, still do.
-- **Documentation is not wiring.** Maven site pages, PMD, Checkstyle and SpotBugs configuration, GraalVM `native-image` metadata and `buildSrc` scripts that mention a class no longer select the whole module.
-- **Spock next to Java.** Compiled Groovy tests are followed through their bytecode instead of their text. A production change in jfairy runs 671 of its 2,101 test cases instead of all of them.
-- **Honest observation.** A passing build that reports no executed test is now inconclusive, not free of failures.
+Local mode (`sieve run --records`) now covers the projects it used to leave out:
 
-Class level still needs suites whose tests reach different code: seven of the 12 projects skip under 7% of their cases, and commons-lang and mybatis/spring skip none. [0.4.0 notes](https://github.com/preacherxp/sieve/blob/v0.4.0/README.md#new-in-040).
+- **Several modules.** Records belong to a module and a test class. An edit in a library reruns the tests that ran it, in every module, and modules that no change reaches start no test JVM. Of 682 open-source projects screened for Sieve, 527 have more than one module.
+- **JUnit 4 and TestNG.** Both have records without the JUnit Platform, on Maven and Gradle. TestNG needs 6.9.10 or newer.
+- **Parallel test classes.** Classes that overlap used to share all their evidence, so any edit reran them all. Work now counts for the class whose test the thread runs; only work on other threads is shared. On a generated project with 350 parallel test classes, an edit reruns the 3 that use it in 2.9 s. 0.5.0 ran all 350 in 16.0 s, and the plain suite takes 3.2 s.
+- **Cheaper recording.** The first run of that project takes 3.8 s instead of 11.6 s, and `.sieve/` holds 5 MB instead of 252 MB.
+- **Gradle scripts that assign `jvmArgs`** no longer switch local mode off without a word.
+- **`replay --walk` on several modules**, to measure local mode on your own history.
+
+The weekly check undoes 32 real bug fixes in 12 open-source projects. Local mode now runs on all of them and [caught all 32](docs/test-coverage.md#upstream-projects-2026-12-22). datafaker's parallel suite reran 7,877 of 74,280 test cases instead of 74,274, and jinjava's JUnit 4 suite 1,887 of 6,690 instead of all.
+
+What stays: recording slows tests that spend their time in tiny project methods; vavr's suite takes about 1.6 times as long when all of it runs. Suites that do most of their work in thread pools or servers, or share a Spring context while they overlap, still rerun together. See [the reference](docs/reference.md#tests-that-run-in-parallel). [0.5.0 notes](https://github.com/preacherxp/sieve/blob/v0.5.0/README.md#new-in-050).
 
 ## CI
 
@@ -157,7 +160,7 @@ Publish available selection JSON and native test reports with `if: always()`, gu
 
 ## Limits
 
-Static analysis cannot see classes named in resources outside `src/`, reflection on non-constant strings, or scanners it does not know. Records assume tests are independent and that passing runs covered their paths; undeclared environment, external services, and floating container tags are not tracked. Modules, nested or not, must sit in directories that match their place in the build. Workspace-local Gradle plugin-only included builds are supported; application composites, Android, and Multiplatform remain unsupported. Concurrent test classes share runtime evidence across overlapping executions; records still require a single module. JavaScript selection sees only literal `import` and `require` specifiers and runner-loaded files: scripts that tests spawn, read as fixtures, or import by a computed path are invisible, and type checking is not part of the selected run.
+Static analysis cannot see classes named in resources outside `src/`, reflection on non-constant strings, or scanners it does not know. Records assume tests are independent and that passing runs covered their paths; undeclared environment, external services, and floating container tags are not tracked. Modules, nested or not, must sit in directories that match their place in the build. Workspace-local Gradle plugin-only included builds are supported; application composites, Android, and Multiplatform remain unsupported. Overlapping test classes share the evidence of threads that run no test. JavaScript selection sees only literal `import` and `require` specifiers and runner-loaded files: scripts that tests spawn, read as fixtures, or import by a computed path are invisible, and type checking is not part of the selected run.
 
 ## Architecture
 
@@ -168,10 +171,10 @@ Static analysis cannot see classes named in resources outside `src/`, reflection
 | `src/` | CLI: `main.rs` (args, Git diff, module selection), `setup.rs` (init/refresh), `classes.rs` (class-level graph), `records.rs` (local mode), `replay.rs` (history replay), `js.rs` (Jest and Vitest), and the Gradle init script |
 | `agent/` | Java agent, bootstrap probe, API stubs, vendored ASM, Maven extension (`agent/maven`) |
 | `tests/` | Integration tests, among them `cli`, `setup`, `native`, `oracle`, `safety`, `records`, `replay`, `js`, `workflows` |
-| `projects/` | Fixtures: `maven`/`gradle` parity pair, `single-*`, `records`, `records-reuse`, `version-bump`, `containers`, `js` (Jest and Vitest) |
+| `projects/` | Fixtures: `maven`/`gradle` parity pair, `single-*`, `records`, `records-reuse`, `junit4` (JUnit 4 and TestNG), `version-bump`, `containers`, `js` (Jest and Vitest) |
 | `samples/` | `bookstore`, `webshop` (5 Spring WebFlux services), `selective-performance`, `gradle-test-suites`, `runtime-plugins`, Kotlin: `kotlin-invoices` (Gradle), `kotlin-shipping` (Maven) |
 | `scenarios.json` | Independent oracle for fixture mutations; the selector never reads it |
-| `docs/adr/` | Decisions: runtime evidence, in-JVM selection, Gradle local mode, construction is not use, CI records, Maven class selection in the build, JavaScript selection through the runner |
+| `docs/adr/` | Decisions: runtime evidence, in-JVM selection, Gradle local mode, construction is not use, CI records, Maven class selection in the build, JavaScript selection through the runner, evidence per module and thread |
 
 Invariants: unknown change widens to `ALL`; build and test failures propagate; selection JSON is written before tests run; fixture expectations stay independent of selector code. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
 
