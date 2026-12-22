@@ -387,7 +387,26 @@ mybatis/spring wires the changed class in a Spring XML file, and `java.policy` i
 commons-lang names test classes in comments.
 
 The unmodified baselines run with `--observe`, which must read every report. The comparison
-ignores object addresses in test names, and does not cover test order or local mode.
+ignores object addresses in test names, and does not cover test order.
+
+The nine projects whose only module is the repository root also run local mode: a green
+`run --records`, then the same edit. The job fails if local mode misses a failure. It caught
+all **23 fixes** it ran on. Sums per project, after the hashing and Git property fixes:
+
+| Project | Fixes | Cases: local / class level / full | Seconds: local / class level / full |
+| --- | ---: | ---: | ---: |
+| navikt/mock-oauth2-server | 3 | 394 / 1,441 / 1,494 | 56 / 102 / 106 |
+| SkillPanel/jfairy | 1 | 101 / 671 / 2,101 | 18 / 19 / 22 |
+| mybatis/spring | 1 | 90 / 213 / 213 | 11 / 15 / 15 |
+| apache/commons-lang | 3 | 230,418 / 338,097 / 338,097 | 192 / 226 / 224 |
+| networknt/json-schema-validator | 3 | 28,735 / 33,588 / 34,116 | 79 / 78 / 79 |
+| datafaker-net/datafaker | 3 | 74,274 / 69,900 / 74,280 | 170 / 91 / 96 |
+| HubSpot/jinjava, casbin-jcasbin, jcommander | 9 | 10,107 / 9,516 / 10,107 | 325 / 303 / 305 |
+
+The last row runs JUnit 4 or TestNG, which the agent does not observe, so every test runs.
+datafaker runs its test classes in parallel: overlapping classes share their evidence, so
+any edit reruns nearly all of them, and recording costs about 25 s per run. The seconds
+come from one shared runner each, without repetition, and the full runs also clean.
 
 ### JVM suite review (2026-12-15)
 
