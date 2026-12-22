@@ -73,6 +73,24 @@ jobs:
           # Google's mirror of Maven Central avoids the HTTP 429 answers shared runners get.
           mkdir -p ~/.m2
           echo '<settings><mirrors><mirror><id>gcs</id><mirrorOf>central</mirrorOf><url>https://maven-central.storage-download.googleapis.com/maven2/</url></mirror></mirrors></settings>' > ~/.m2/settings.xml
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle <<'EOF'
+          def mirror = { repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach {
+                  if (it.url.toString().startsWith('https://repo.maven.apache.org/maven2')) {
+                      it.url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+          }
+          beforeSettings {
+              mirror(it.pluginManagement.repositories)
+              mirror(it.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+              mirror(buildscript.repositories)
+              mirror(repositories)
+          }
+          EOF
           echo "ARTIFACT=${REPO//\//__}" >> "$GITHUB_ENV"
           python3 scripts/upstream-projects.py fixtures/upstream/projects.json "$REPO" "$RUNNER_TEMP/upstream"
       - uses: actions/upload-artifact@v4
