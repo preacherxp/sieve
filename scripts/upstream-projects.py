@@ -136,7 +136,7 @@ for i, fix in enumerate(p["fixes"]):
         entry.update(mode=data.get("mode"), reason=data.get("reason"), missed=lost)
         entry["selected"] = dict(exit=code2, seconds=seconds2, cases=count2, extra=list((Counter(failed2) - Counter(failed)).elements()))
         entry["outcome"] = "MISSED" if lost else "caught" if failed == failed2 and code == code2 else "caught, outcomes differ"
-        if result["modules"] == 1:
+        if list(config["modules"]) == ["."]:
             # Local mode: a green run records what each test does, then the same edit follows.
             git("checkout", "-q", "--", ".")
             code3, seconds3, count3, red, _ = sieve(f"fix{i}-record", "--records")
@@ -147,5 +147,7 @@ for i, fix in enumerate(p["fixes"]):
                 green=dict(exit=code3, seconds=seconds3, cases=count3, failed=red[:30]), exit=code4, seconds=seconds4,
                 cases=count4, missed=lost, extra=list((Counter(failed4) - Counter(failed)).elements())[:30], reason=data.get("reason"),
                 outcome="MISSED" if lost else "not green" if code3 or red else "caught")
+            if lost:
+                entry["outcome"] = "MISSED by local mode"
     git("checkout", "-q", "--", ".")
 finish(next((r["outcome"] for r in result["regressions"] if r["outcome"] != "caught"), "caught"))
