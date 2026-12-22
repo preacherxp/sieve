@@ -900,9 +900,13 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// A module's name in the one flat directory of records; `%` keeps `a/b` and `a%2Fb` apart.
+fn encoded(module: &str) -> String {
+    module.replace('%', "%25").replace('/', "%2F")
+}
+
 fn record_path(dir: &Path, module: &str, test: &str) -> PathBuf {
-    // One flat directory; `%` keeps modules `a/b` and `a%2Fb` apart.
-    let test = qualified(&module.replace('%', "%25").replace('/', "%2F"), test);
+    let test = qualified(&encoded(module), test);
     dir.join("records")
         .join(format!("{}.json", test.replace(':', "%3A")))
 }
@@ -2017,6 +2021,8 @@ const VOLATILE: &[&str] = &[
     "surefire.test.class.path",
     "java.vm.compressedOopsMode",
     "org.gradle.test.worker",
+    "maven.ext.class.path",
+    "sieve.skip",
 ];
 
 /// Properties that jgitver and git-commit-id-maven-plugin set per commit and per dirty tree.
@@ -3036,14 +3042,24 @@ fn tree(config: &Config, workspace: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 /// The last `sieve run` in local mode.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct LastRun {
     key: String,
     passed: bool,
+    /// The build output holds everything in `tree`: the run compiled it, whether or not its
+    /// tests passed.
+    #[serde(default)]
+    compiled: bool,
     #[serde(default)]
     context: String,
     build: String,
     tree: BTreeMap<String, String>,
+    /// Jars and other agents of the test JVMs.
+    #[serde(default)]
+    external: String,
+    /// After a passing run of several modules.
+    #[serde(default)]
+    modules: BTreeMap<String, ModuleRun>,
 }
 
 /// Why the build must start with `clean`: output from deleted or renamed files, or from
@@ -3057,10 +3073,10 @@ fn clean_reason(
     let Some(last) = last else {
         return Some("No earlier local run".into());
     };
-    if !last.passed {
+    if !last.compiled {
         // Pending state is written before Maven starts. An interrupted clean must never
         // make preserved-metadata source edits look compiled to the next run.
-        return Some("Earlier local run did not pass or finish".into());
+        return Some("Earlier local run did not compile or finish".into());
     }
     if last.build != build {
         return Some("Build input changed".into());
@@ -3085,25 +3101,80 @@ fn clean_reason(
         .map(|(path, _)| format!("Generated input changed: {path}"))
 }
 
-/// Content hashes of every file that any record lists, so that an edit to one of them ends the
-/// fast path even where the tree leaves it out (ignored and Git-ignored paths).
-fn recorded_files(dir: &Path, workspace: &Path) -> String {
-    let mut files = BTreeSet::new();
+/// The files that records list, per module as [`record_path`] spells it.
+fn recorded_files(dir: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in fs::read_dir(dir.join("records"))
         .into_iter()
         .flatten()
         .flatten()
     {
         if let Some(record) = read_json::<RecordInputs>(&entry.path()) {
-            files.extend(record.files.into_keys());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let module = name.split_once("%3A").map_or(".", |(module, _)| module);
+            files
+                .entry(module.to_owned())
+                .or_default()
+                .extend(record.files.into_keys());
         }
     }
-    let mut h = bytecode::Hasher::default();
-    for file in files {
-        h.field(file.as_bytes())
-            .field(recorded_hash(workspace, &file).as_bytes());
+    files
+}
+
+/// What a module's tests depended on when they last passed, without its sources.
+#[derive(Default, Serialize, Deserialize)]
+struct ModuleRun {
+    state: String,
+    /// [`qualified`] names.
+    tests: BTreeSet<String>,
+}
+
+/// Per module, a digest of the build output its tests see and of the files its records list,
+/// so that an edit to one of them counts even where the tree leaves it out.
+fn module_states(layout: &Layout, dir: &Path) -> Result<BTreeMap<String, String>> {
+    let hashes = Hashes::new(&layout.workspace);
+    let recorded = recorded_files(dir);
+    let mut outputs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut states = BTreeMap::new();
+    for module in layout.config.modules.keys() {
+        let mut h = bytecode::Hasher::default();
+        for (dir, _, _) in layout.visible(module) {
+            if !outputs.contains_key(&dir) {
+                outputs.insert(dir.clone(), output_state(&dir)?);
+            }
+            h.field(dir.to_string_lossy().as_bytes())
+                .field(outputs[&dir].as_bytes());
+        }
+        for file in recorded.get(&encoded(module)).into_iter().flatten() {
+            h.field(file.as_bytes()).field(hashes.of(file).as_bytes());
+        }
+        states.insert(module.clone(), h.finish());
     }
-    h.finish()
+    Ok(states)
+}
+
+/// The modules whose tests no change since the last passing run reaches, by the module graph:
+/// their test JVMs need not start to find that out.
+fn unreached_modules(
+    layout: &Layout,
+    last: &LastRun,
+    changed: &BTreeSet<String>,
+    states: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let Layout { workspace, config } = layout;
+    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
+    if config.build_fingerprint.as_ref() != Some(&graph) {
+        return Ok(BTreeSet::new());
+    }
+    let selected = config.select(changed.clone(), "").modules;
+    Ok(last
+        .modules
+        .iter()
+        .filter(|(module, run)| {
+            !selected.contains(*module) && states.get(*module) == Some(&run.state)
+        })
+        .map(|(module, _)| module.clone())
+        .collect())
 }
 
 /// Marks the records of test classes that failed in the build reports, and after a failed
@@ -3234,9 +3305,15 @@ fn jvm_pid(path: &Path, prefix: &str) -> String {
         .map_or_else(|| std::process::id().to_string(), str::to_owned)
 }
 
-fn summarize(dir: &Path, selection: &mut Selection) -> Result<bool> {
+/// Adds what the test JVMs decided and ran to the selection, and the tests of modules whose
+/// JVMs did not start.
+fn summarize(dir: &Path, selection: &mut Selection, quiet: BTreeSet<String>) -> Result<bool> {
     let mut ran = BTreeSet::new();
-    let mut dropped = BTreeSet::new();
+    for test in &quiet {
+        let reason = "No change since the last passing run reaches the module".into();
+        selection.reasons.insert(test.clone(), reason);
+    }
+    let mut dropped = quiet;
     let mut decided = false;
     let mut reliable = true;
     let mut notes = Vec::new();
@@ -3523,7 +3600,8 @@ fn invocation(
     Ok(h.finish())
 }
 
-fn output_state(workspace: &Path) -> Result<String> {
+/// Digest of every file below an output directory.
+fn output_state(dir: &Path) -> Result<String> {
     fn collect(dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<()> {
         if !dir.is_dir() {
             return Ok(());
@@ -3539,10 +3617,34 @@ fn output_state(workspace: &Path) -> Result<String> {
         Ok(())
     }
     let mut files = BTreeMap::new();
-    for (dir, _) in Layout::read(workspace)?.outputs() {
-        collect(&dir, &mut files)?;
-    }
+    collect(dir, &mut files)?;
     Ok(bytecode::hash(&serde_json::to_vec(&files)?))
+}
+
+/// The tree to compare the next one with, and whether the build output holds it. A failed
+/// Maven build leaves later modules as an earlier run built them, or as unknown.
+fn compiled_tree(
+    config: &Config,
+    last: Option<&LastRun>,
+    tree: BTreeMap<String, String>,
+    success: bool,
+    tested: &BTreeSet<String>,
+) -> (BTreeMap<String, String>, bool) {
+    let behind = |path: &str| match config.module_of(path) {
+        Some(module) => !tested.contains(module),
+        None => true,
+    };
+    if success || !tested.is_empty() && config.modules.keys().all(|m| tested.contains(m)) {
+        return (tree, true);
+    }
+    let Some(last) = last.filter(|l| l.compiled && !tested.is_empty()) else {
+        return (tree, false);
+    };
+    let mut kept: BTreeMap<String, String> =
+        tree.into_iter().filter(|(path, _)| !behind(path)).collect();
+    let old = last.tree.iter().filter(|(path, _)| behind(path));
+    kept.extend(old.map(|(p, s)| (p.clone(), s.clone())));
+    (kept, true)
 }
 
 /// `sieve run` in local mode: one incremental Maven build with the agent.
@@ -3622,17 +3724,25 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         .field(context.as_bytes())
         .field(env!("CARGO_PKG_VERSION").as_bytes());
     // The files that records list, as they are now; stored with what this run recorded.
-    let keyed = |key: &bytecode::Hasher| -> Result<String> {
+    let layout = Layout::read(workspace)?;
+    let external = || -> Result<String> {
+        let mut h = bytecode::Hasher::default();
+        h.field(Jars::open(&dir).state().as_bytes())
+            .field(agent_inputs(&dir)?.as_bytes());
+        Ok(h.finish())
+    };
+    let keyed = |key: &bytecode::Hasher, states: &BTreeMap<String, String>| -> Result<String> {
         let mut key = key.clone();
-        key.field(recorded_files(&dir, workspace).as_bytes());
-        key.field(Jars::open(&dir).state().as_bytes());
-        key.field(agent_inputs(&dir)?.as_bytes());
+        key.field(external()?.as_bytes());
         // IDE and plain Maven builds can change bytecode without changing workspace sources.
-        key.field(output_state(workspace)?.as_bytes());
+        for state in states.values() {
+            key.field(state.as_bytes());
+        }
         Ok(key.finish())
     };
     let base_key = key;
-    let key = keyed(&base_key)?;
+    let states = module_states(&layout, &dir)?;
+    let key = keyed(&base_key, &states)?;
     let state = dir.join("last-run.json");
     let last: Option<LastRun> = read_json(&state);
     let mut selection = config.all("Test records decide inside the test JVM");
@@ -3679,11 +3789,10 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     write_json(
         &state,
         &LastRun {
-            key: String::new(),
-            passed: false,
             context: context.clone(),
             build: last.as_ref().map_or_else(String::new, |l| l.build.clone()),
             tree: seen,
+            ..LastRun::default()
         },
     )?;
     // A Gradle test JVM cannot see `--tests`, so named tests switch selection off here.
@@ -3698,6 +3807,24 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         last.as_ref()
             .is_some_and(|l| l.passed && l.context == context)
     });
+    // The extension that keeps a Maven module's tests from starting may be in use already.
+    let skippable = gradle || !crate::setup::own_maven_extensions(workspace, &extra);
+    let quiet = match &last {
+        Some(last)
+            if last.passed
+                && last.context == context
+                && last.build == build
+                && last.external == external()?
+                && mode == "select"
+                && !explicit
+                && clean.is_none()
+                && config.must_run.is_empty()
+                && skippable =>
+        {
+            unreached_modules(&layout, last, &selection.changed, &states)?
+        }
+        _ => BTreeSet::new(),
+    };
     let option = agent_option(
         workspace,
         &dir,
@@ -3741,6 +3868,22 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         &mut command,
         &mut args,
     );
+    if !quiet.is_empty() {
+        if gradle {
+            let modules = config.modules.keys().filter(|m| !quiet.contains(*m));
+            let modules: Vec<&str> = modules.map(String::as_str).collect();
+            args.push(format!("-Pimpact.modules={}", modules.join(",")));
+        } else {
+            let list = run_dir.join("skip.txt");
+            let dirs = quiet.iter().map(|m| plain(&layout.dir(m)) + "\n");
+            fs::write(&list, dirs.collect::<String>())?;
+            args.push(format!(
+                "-Dmaven.ext.class.path={}",
+                plain(&maven_extension()?)
+            ));
+            args.push(format!("-Dsieve.skip={}", plain(&list)));
+        }
+    }
     args.extend(extra);
     // Reports of dropped tests would otherwise survive from earlier runs.
     crate::timing::clear_reports(workspace, &config.tool)?;
@@ -3756,7 +3899,30 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         build_tool.env("JDK_JAVA_OPTIONS", java_options(&option));
     }
     let status = build_tool.current_dir(workspace).args(&args).status()?;
-    let reliable = summarize(&dir, &mut selection)?;
+    let last_tests = last.as_ref().map(|l| &l.modules);
+    let quiet_tests: BTreeSet<String> = quiet
+        .iter()
+        .filter_map(|module| last_tests?.get(module))
+        .flat_map(|run| run.tests.iter().cloned())
+        .collect();
+    let mut reliable = summarize(&dir, &mut selection, quiet_tests)?;
+    let now = module_states(&layout, &dir)?;
+    if !quiet.is_empty() {
+        selection.reason = format!(
+            "{}; no test JVM for {} of {} modules, which no change reaches",
+            selection.reason,
+            quiet.len(),
+            config.modules.len()
+        );
+        // The build itself changed what their tests see: the next run asks their records.
+        if let Some(module) = quiet.iter().find(|m| now.get(*m) != states.get(*m)) {
+            reliable = false;
+            selection.reason = format!(
+                "{}; the output of {module} changed without a source change",
+                selection.reason
+            );
+        }
+    }
     if !reliable {
         selection.reason = format!(
             "{}; incomplete runtime evidence; no-build shortcut disabled",
@@ -3823,14 +3989,43 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     write(&selection)?;
     print_summary(&selection, config.modules.len());
     let passed = status.success() && failed.is_empty() && observed && reliable;
+    let mut modules: BTreeMap<String, ModuleRun> = BTreeMap::new();
+    let mut tested = BTreeSet::new();
+    for test in selection.tests.iter().chain(&selection.skipped) {
+        let module = test.rsplit_once(':').map_or(".", |(module, _)| module);
+        tested.insert(module.to_owned());
+        let run = modules.entry(module.to_owned()).or_default();
+        run.tests.insert(test.clone());
+    }
+    for (module, state) in &now {
+        modules.entry(module.clone()).or_default().state = state.clone();
+    }
+    // Test failures come after compilation; other failures may come before.
+    if !status.success() && failed.is_empty() {
+        tested.clear();
+    }
+    let (tree, compiled) = compiled_tree(config, last.as_ref(), tree, status.success(), &tested);
+    // Later modules still hold the output of the build inputs they were built with.
+    let build = match &last {
+        Some(last) if !status.success() && !config.modules.keys().all(|m| tested.contains(m)) => {
+            last.build.clone()
+        }
+        _ => build,
+    };
     write_json(
         &state,
         &LastRun {
-            key: keyed(&base_key)?,
+            key: keyed(&base_key, &now)?,
             passed,
+            compiled,
             context,
             build,
             tree,
+            external: external()?,
+            modules: match passed && config.modules.len() > 1 {
+                true => modules,
+                false => BTreeMap::new(),
+            },
         },
     )?;
     // The exit status stays Maven's, which ignored failures leave at success.
@@ -4210,7 +4405,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"tool": "maven", "modules": {".": []}}))
                 .unwrap();
         let mut selection = config.all("test");
-        summarize(temp.path(), &mut selection).unwrap();
+        summarize(temp.path(), &mut selection, BTreeSet::new()).unwrap();
         assert_eq!(selection.reasons["a.UnitTest"], "Unchanged test record");
         assert_eq!(selection.reasons["a.FlowIT"], "Changed method: a/B#c()V");
         assert_eq!(selection.reasons["a.Base"], "No record");
@@ -4280,28 +4475,26 @@ mod tests {
                 .map(|(p, s)| (p.to_string(), s.to_string()))
                 .collect()
         };
-        let last = LastRun {
-            key: String::new(),
-            passed: true,
-            context: String::new(),
-            build: "b".into(),
-            tree: tree(&[
+        let run = |compiled: bool, build: &str, tree: BTreeMap<String, String>| LastRun {
+            compiled,
+            build: build.into(),
+            tree,
+            ..LastRun::default()
+        };
+        let last = run(
+            true,
+            "b",
+            tree(&[
                 ("src/A.java", "1:1"),
                 ("src/main/resources/api/x.yaml", "1:1"),
             ]),
-        };
+        );
         assert!(clean_reason(&config, None, &last.tree, "b").is_some());
         assert_eq!(clean_reason(&config, Some(&last), &last.tree, "b"), None);
-        let interrupted = LastRun {
-            passed: false,
-            key: String::new(),
-            context: String::new(),
-            build: last.build.clone(),
-            tree: last.tree.clone(),
-        };
+        let interrupted = run(false, "b", last.tree.clone());
         assert!(clean_reason(&config, Some(&interrupted), &last.tree, "b")
             .unwrap()
-            .contains("did not pass or finish"));
+            .contains("did not compile or finish"));
         assert!(clean_reason(&config, Some(&last), &last.tree, "c").is_some());
         let edited = tree(&[
             ("src/A.java", "2:2"),
@@ -4319,6 +4512,32 @@ mod tests {
         assert!(clean_reason(&config, Some(&last), &generated, "b")
             .unwrap()
             .contains("Generated"));
+
+        // `b` never compiled after `a`'s tests failed: its deleted file still needs `clean`.
+        let config: Config = serde_json::from_value(
+            serde_json::json!({"tool": "maven", "modules": {"a": [], "b": ["a"]}}),
+        )
+        .unwrap();
+        let old = tree(&[("a/src/A.java", "1:1"), ("b/src/B.java", "1:1")]);
+        let new = tree(&[("a/src/A.java", "2:2")]);
+        let last = run(true, "b", old.clone());
+        let only = |modules: &[&str]| modules.iter().map(|m| m.to_string()).collect();
+        let (kept, compiled) =
+            compiled_tree(&config, Some(&last), new.clone(), false, &only(&["a"]));
+        assert!(compiled);
+        assert_eq!(
+            kept,
+            tree(&[("a/src/A.java", "2:2"), ("b/src/B.java", "1:1")])
+        );
+        assert!(clean_reason(&config, Some(&run(true, "b", kept)), &new, "b").is_some());
+        let (none, one, all) = (only(&[]), only(&["a"]), only(&["a", "b"]));
+        let compiled =
+            |last, success, tested| compiled_tree(&config, last, new.clone(), success, tested);
+        assert_eq!(compiled(Some(&last), false, &all), (new.clone(), true));
+        assert_eq!(compiled(None, true, &none), (new.clone(), true));
+        // Compilation failed, or `b` is in an unknown state.
+        assert!(!compiled(Some(&last), false, &none).1);
+        assert!(!compiled(None, false, &one).1);
     }
 
     #[test]
@@ -4331,11 +4550,10 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "return a + b;").unwrap();
         let last = LastRun {
-            key: String::new(),
-            passed: true,
-            context: String::new(),
+            compiled: true,
             build: "b".into(),
             tree: tree(&config, temp.path()).unwrap(),
+            ..LastRun::default()
         };
         let metadata = fs::metadata(&source).unwrap();
         fs::write(&source, "return a - b;").unwrap();

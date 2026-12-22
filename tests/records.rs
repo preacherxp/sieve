@@ -357,7 +357,17 @@ fn module_records(p: Project) {
             }
         }"#,
     );
+    // Unreached modules are known only from an up-to-date module graph.
+    let wrapper = p.temp.path().join("tool-counting");
+    let mut refresh = p.command(&["refresh", "--workspace", root.to_str().unwrap()]);
+    refresh.args(["--executable", wrapper.to_str().unwrap()]);
+    if std::env::var_os("IMPACT_OFFLINE").is_some() {
+        refresh.args(["--", if p.gradle { "--offline" } else { "-o" }]);
+    }
+    let output = refresh.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     commit(&root, "more tests");
+    let reason = |selection: &Value| selection["reason"].as_str().unwrap().to_owned();
     let run = |label: &str| {
         let (code, selection, starts) = p.run_with(&["--records"], &[]);
         let tests: BTreeSet<String> = selection["tests"]
@@ -402,10 +412,12 @@ fn module_records(p: Project) {
         "\"receipt\"",
         "\"rec\" + \"eipt\".toString()",
     );
-    check(
+    let leaf = check(
         "the other module's class of the same name",
         &["checkout:ReceiptTest", "checkout:SameTest"],
     );
+    assert!(reason(&leaf).contains("no test JVM for"), "{leaf:#}");
+    assert_eq!(leaf["summary"]["classes_total"], total, "{leaf:#}");
 
     p.edit(
         "pricing/src/main/java/example/TaxRules.java",
@@ -442,6 +454,8 @@ fn module_records(p: Project) {
     assert_eq!(code, 0, "{fixed:#}");
     assert!(tests.contains("checkout:RatesTest"), "{fixed:#}");
     assert!(!tests.contains("pricing:TaxRulesTest"), "{fixed:#}");
+    // Failed tests ran on compiled classes, so nothing calls for a clean build.
+    assert!(!reason(&fixed).contains("clean:"), "{fixed:#}");
 
     // Without the edge in `impact.json`, code from `pricing` cannot be followed.
     let config = root.join("impact.json");
