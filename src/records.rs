@@ -1691,8 +1691,26 @@ const VOLATILE: &[&str] = &[
     "org.gradle.test.worker",
 ];
 
-/// Properties that version plugins set per commit and per dirty tree, such as jgitver's SHA.
-const VOLATILE_PREFIXES: &[&str] = &["jgitver."];
+/// Properties that jgitver and git-commit-id-maven-plugin set per commit and per dirty tree.
+/// Surefire passes Maven's project properties to the test JVM, so the first edit after a
+/// commit would otherwise invalidate every record. Other `git.*` properties still count.
+fn stamped_by_git(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "jgitver.",
+        "git.build.",
+        "git.closest.tag.",
+        "git.commit.",
+        "git.local.branch.",
+    ];
+    const NAMES: &[&str] = &[
+        "git.branch",
+        "git.dirty",
+        "git.tag",
+        "git.tags",
+        "git.total.commit.count",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// Portable records leave out the host's identity, which tests do not depend on; the JDK is
 /// checked separately. Locations inside other properties become placeholders instead.
@@ -1720,7 +1738,7 @@ fn jvm_context(workspace: &Path, dir: &Path) -> String {
         .collect();
     let ignored = |name: &str| {
         VOLATILE.contains(&name)
-            || VOLATILE_PREFIXES.iter().any(|p| name.starts_with(p))
+            || stamped_by_git(name)
             || ignored.iter().any(|p| match p.strip_suffix('*') {
                 Some(prefix) => name.starts_with(prefix),
                 None => name == *p,
@@ -3897,6 +3915,16 @@ mod tests {
         assert!(temp.path().join("execution.lock").is_file());
         assert!(execution_guard(temp.path(), "session").is_err());
         assert!(execution_guard(temp.path(), "").unwrap().is_some());
+    }
+
+    #[test]
+    fn only_generated_git_properties_are_volatile() {
+        for name in ["git.dirty", "git.commit.id.describe-short", "jgitver.x"] {
+            assert!(stamped_by_git(name), "{name}");
+        }
+        for name in ["git.url", "git.executable", "git.commit", "app.git.dirty"] {
+            assert!(!stamped_by_git(name), "{name}");
+        }
     }
 
     #[test]

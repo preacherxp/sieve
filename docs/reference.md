@@ -625,7 +625,8 @@ A test class is dropped when its last run passed and none of the following chang
   (`"record_env": ["SERVICE_MODE"]` in `impact.json`). Properties that change with every
   commit without changing behavior can be excluded with `"record_ignore_properties":
   ["git.*", "build.number"]` (names, or prefixes ending in `*`); the `jgitver.*`
-  properties that jgitver passes into the test JVM are always excluded. A test that reads an
+  properties that jgitver passes into the test JVM, and those git-commit-id-maven-plugin
+  sets, such as `git.dirty` and `git.commit.*`, are always excluded. A test that reads an
   excluded property is not rerun when it changes. When records are invalidated this way,
   the reason names the changed properties; `.sieve/contexts/` keeps their names with a
   digest of each value, never the values;
