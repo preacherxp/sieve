@@ -104,15 +104,34 @@ final class Transformer implements ClassFileTransformer {
         boolean builder = name.equals("org/junit/runners/model/RunnerBuilder");
         boolean testng = name.equals("org/testng/TestNG");
         boolean junit = !name.equals("org/junit/internal/builders/IgnoredClassRunner") && mentions(bytes, NOTIFIER);
-        if (Runners.platform || !(provider || handover || lazy || gradle || builder || testng || junit)) {
+        boolean node = name.equals("org/junit/platform/engine/support/hierarchical/NodeTestTask");
+        if (!node && (Runners.platform || !(provider || handover || lazy || gradle || builder || testng || junit))) {
             return bytes;
         }
         ClassReader reader = new ClassReader(bytes);
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        String descriptor = "Lorg/junit/platform/engine/TestDescriptor;";
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            private boolean described;
+
+            @Override
+            public sieve.agent.asm.FieldVisitor visitField(int access, String field, String type, String signature, Object value) {
+                described |= field.equals("testDescriptor") && type.equals(descriptor);
+                return super.visitField(access, field, type, signature, value);
+            }
+
             @Override
             public MethodVisitor visitMethod(int access, String method, String type, String signature, String[] exceptions) {
                 MethodVisitor next = super.visitMethod(access, method, type, signature, exceptions);
+                // Without this hook, overlapping classes share all their evidence.
+                if (node && described && method.equals("execute") && type.equals("()V")) {
+                    return new Hook(next, code -> {
+                        code.visitVarInsn(Opcodes.ALOAD, 0);
+                        code.visitVarInsn(Opcodes.ALOAD, 0);
+                        code.visitFieldInsn(Opcodes.GETFIELD, name, "testDescriptor", descriptor);
+                        call(code, "nodeStarted", "(Ljava/lang/Object;Ljava/lang/Object;)V");
+                    }, code -> report(code, 0, "nodeFinished"));
+                }
                 if ((access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT)) != 0) {
                     return next;
                 }
@@ -208,6 +227,9 @@ final class Transformer implements ClassFileTransformer {
     private byte[] probes(String name, ProtectionDomain domain, byte[] bytes) {
         boolean creation = name.equals(SINGLETONS) || name.equals(FACTORY_BEANS);
         try {
+            if (name.equals("java/util/concurrent/ForkJoinTask")) {
+                return taskHooks(bytes);
+            }
             if (jdk.contains(name)) {
                 return fileProbes(bytes);
             }
@@ -469,6 +491,24 @@ final class Transformer implements ClassFileTransformer {
      * Reports the {@code File}, {@code String}, or {@code Path} that a method opens, lists, or
      * probes: the first parameter, or the {@code File} or {@code ZipFile} itself.
      */
+    /** Brackets the one method that runs a fork/join task; it catches what the task throws. */
+    private static byte[] taskHooks(byte[] bytes) {
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String type, String signature, String[] exceptions) {
+                MethodVisitor next = super.visitMethod(access, method, type, signature, exceptions);
+                if (!method.equals("doExec") || !type.startsWith("()")) {
+                    return next;
+                }
+                Probe.tasks = true;
+                return new Hook(next, code -> call(code, "taskStarted", "()V"), code -> call(code, "taskFinished", "()V"));
+            }
+        }, 0);
+        return writer.toByteArray();
+    }
+
     private static byte[] fileProbes(byte[] bytes) {
         return prepend(bytes, (code, owner, access, method, descriptor) -> {
             int slot = slot(owner, access, method, descriptor);

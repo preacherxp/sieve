@@ -98,7 +98,7 @@ struct Raw {
     #[serde(default)]
     started: u64,
     parallel: bool,
-    /// New agents union the evidence of overlapping test classes.
+    /// Agents that tell the evidence of overlapping test classes apart, or share it.
     #[serde(default)]
     parallel_safe: bool,
     #[serde(default)]
@@ -1125,7 +1125,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     } else if raw.parallel {
         summary
             .notes
-            .push("Overlapping test classes share conservative runtime evidence".into());
+            .push("Test classes ran in parallel; work outside their own threads counts for all that overlapped".into());
     }
     for error in &raw.errors {
         summary
@@ -3389,7 +3389,7 @@ fn summarize(dir: &Path, selection: &mut Selection, quiet: BTreeSet<String>) -> 
         (false, false) => "SUBSET",
     };
     if !decided && !ran.is_empty() && notes.is_empty() {
-        notes.push("No record selection decision was reported by the test JVM; check .sieve/agent.log and the build output (requires Java 17+ and a supported JUnit Platform provider)".into());
+        notes.push("No record selection decision was reported by the test JVM; check .sieve/agent.log and the build output (requires Java 17+ and JUnit or TestNG)".into());
     }
     if !notes.is_empty() {
         selection.reason = format!("{}; {}", selection.reason, notes.join("; "));
@@ -3951,7 +3951,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     let observed = unobserved.is_empty();
     if !observed {
         selection.reason = format!(
-            "{}; {} test classes ran without Sieve execution-listener events; record selection is inactive for them (requires Java 17+ and a supported JUnit Platform provider); no-build shortcut disabled",
+            "{}; {} test classes ran without Sieve execution-listener events; record selection is inactive for them (requires Java 17+ and JUnit or TestNG); no-build shortcut disabled",
             selection.reason,
             unobserved.len()
         );

@@ -144,8 +144,11 @@ fn check(engine: Engine) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     let maven = std::env::var("IMPACT_MAVEN").unwrap_or_else(|_| "mvn".into());
-    let inactive = matches!(engine, Engine::TestNg { platform: false });
-    let surefire = if inactive { "3.5.2" } else { "3.6.0" };
+    let surefire = match engine {
+        // Runs TestNG itself, without the JUnit Platform.
+        Engine::TestNg { platform: false } => "3.5.2",
+        _ => "3.6.0",
+    };
     let junit = if matches!(engine, Engine::Junit6) {
         "6.0.3"
     } else {
@@ -209,15 +212,6 @@ fn check(engine: Engine) {
         serde_json::json!(["example.PeerTest", "example.ServiceTest"]),
         "{prime:#}"
     );
-    if inactive {
-        assert!(
-            prime["reason"]
-                .as_str()
-                .unwrap()
-                .contains("without Sieve execution-listener events"),
-            "{prime:#}"
-        );
-    }
     write(
         &root,
         "src/main/java/example/Unused.java",
@@ -225,12 +219,8 @@ fn check(engine: Engine) {
     );
     let (passed, unrelated) = selected(&root, &maven, true);
     assert!(passed, "unrelated: {unrelated:#}");
-    if inactive {
-        assert_eq!(unrelated["tests"], prime["tests"], "{unrelated:#}");
-    } else {
-        assert_eq!(unrelated["mode"], "NONE", "{unrelated:#}");
-        assert_eq!(unrelated["skipped"], prime["tests"], "{unrelated:#}");
-    }
+    assert_eq!(unrelated["mode"], "NONE", "{unrelated:#}");
+    assert_eq!(unrelated["skipped"], prime["tests"], "{unrelated:#}");
     write(
         &root,
         "src/main/java/example/Service.java",
@@ -239,18 +229,16 @@ fn check(engine: Engine) {
     let (passed, fault) = selected(&root, &maven, true);
     assert!(!passed, "missed planted fault: {fault:#}");
     assert_service_failed(&root);
-    if !inactive {
-        assert_eq!(
-            fault["tests"],
-            serde_json::json!(["example.ServiceTest"]),
-            "{fault:#}"
-        );
-        assert_eq!(
-            fault["skipped"],
-            serde_json::json!(["example.PeerTest"]),
-            "{fault:#}"
-        );
-    }
+    assert_eq!(
+        fault["tests"],
+        serde_json::json!(["example.ServiceTest"]),
+        "{fault:#}"
+    );
+    assert_eq!(
+        fault["skipped"],
+        serde_json::json!(["example.PeerTest"]),
+        "{fault:#}"
+    );
     let (passed, static_fault) = selected(&root, &maven, false);
     assert!(
         !passed,
@@ -296,6 +284,6 @@ fn testng_platform_records_and_classes() {
 
 #[test]
 #[ignore = "requires Java 17+, Maven and TestNG 7.11/Surefire 3.5 dependencies"]
-fn testng_legacy_fails_open_and_classes_select() {
+fn testng_legacy_records_and_classes() {
     check(Engine::TestNg { platform: false });
 }

@@ -22,6 +22,11 @@ public interface Hooks {
 
     void finished(Object runner);
 
+    /** This thread prepares, runs and cleans up a node of the JUnit Platform's test tree. */
+    void nodeStarted(Object task, Object descriptor);
+
+    void nodeFinished(Object task);
+
     void failed(Object failure);
 
     /** A TestNG instance is about to run. */

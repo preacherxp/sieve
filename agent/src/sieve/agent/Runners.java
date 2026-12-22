@@ -97,7 +97,9 @@ final class Runners implements Hooks {
     public void started(Object runner) {
         Class<?> type = active() ? tested(runner) : null;
         if (type != null) {
-            State.classStarted(State.top(type.getName()));
+            String name = State.top(type.getName());
+            State.nodeStarted(runner, name, false);
+            State.classStarted(name);
         }
     }
 
@@ -106,6 +108,21 @@ final class Runners implements Hooks {
         Class<?> type = active() ? tested(runner) : null;
         if (type != null) {
             State.classFinished(State.top(type.getName()));
+            State.nodeFinished(runner);
+        }
+    }
+
+    @Override
+    public void nodeStarted(Object task, Object descriptor) {
+        if (State.enabled()) {
+            Nodes.started(task, descriptor);
+        }
+    }
+
+    @Override
+    public void nodeFinished(Object task) {
+        if (State.enabled()) {
+            State.nodeFinished(task);
         }
     }
 

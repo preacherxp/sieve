@@ -781,6 +781,8 @@ public class Service {
     public static int first() { return 1; }
     public static int second() { return 2; }
     public static int independent() { return 3; }
+    public static int onlyFirst() { return 4; }
+    public static int onlySecond() { return 5; }
 }
 "#,
     );
@@ -796,11 +798,16 @@ public class Service {
 package example;
 class Rendezvous {
     static final java.util.concurrent.CyclicBarrier both = new java.util.concurrent.CyclicBarrier(2);
-    static void meet() throws Exception { both.await(15, java.util.concurrent.TimeUnit.SECONDS); }
+    static void meet() throws Exception { both.await(5, java.util.concurrent.TimeUnit.SECONDS); }
 }
 "#,
     );
-    for (name, method, value) in [("FirstTest", "first", 1), ("SecondTest", "second", 2)] {
+    // Each class calls one method itself and one through a pool, where the other class's
+    // waiting thread may run it.
+    for (name, method, value, own) in [
+        ("FirstTest", "first", 1, "onlyFirst() - 3"),
+        ("SecondTest", "second", 2, "onlySecond() - 3"),
+    ] {
         write(
             &p.root(),
             &format!("src/test/java/example/{name}.java"),
@@ -812,6 +819,7 @@ class {name} {{
         Rendezvous.meet();
         int actual = java.util.concurrent.CompletableFuture.supplyAsync(Service::{method}).join();
         org.junit.jupiter.api.Assertions.assertEquals({value}, actual);
+        org.junit.jupiter.api.Assertions.assertEquals({value}, Service.{own});
         Rendezvous.meet();
     }}
 }}
@@ -836,7 +844,10 @@ class IndependentTest {
         "first parallel run",
         &["FirstTest", "SecondTest", "IndependentTest"],
     );
-    for name in ["FirstTest", "SecondTest"] {
+    for (name, own, other) in [
+        ("FirstTest", "onlyFirst", "onlySecond"),
+        ("SecondTest", "onlySecond", "onlyFirst"),
+    ] {
         let record: Value = serde_json::from_slice(
             &fs::read(p.root().join(format!(".sieve/records/example.{name}.json"))).unwrap(),
         )
@@ -844,7 +855,24 @@ class IndependentTest {
         for method in ["example/Service#first()I", "example/Service#second()I"] {
             assert!(record["methods"].get(method).is_some(), "{record:#}");
         }
+        let used = |method: &str| {
+            let key = format!("example/Service#{method}()I");
+            record["methods"].get(key).is_some()
+        };
+        assert!(used(own) && !used(other), "{record:#}");
     }
+    p.edit(
+        "src/main/java/example/Service.java",
+        "return 5;",
+        "int value = 5; return value;",
+    );
+    // The barrier needs both classes, so this only looks at the choice.
+    let (_, precise, _) = p.run(&[]);
+    assert_eq!(
+        names(&precise["tests"]),
+        set(&["SecondTest"]),
+        "{precise:#}"
+    );
     p.edit(
         "src/main/java/example/Service.java",
         "return 1;",

@@ -42,19 +42,131 @@ final class State {
     private static final List<String> ERRORS = Collections.synchronizedList(new ArrayList<>());
 
     private static final class Run {
-        final Bucket own = new Bucket();
+        final Bucket own;
         final Map<String, Bucket> cases = new LinkedHashMap<>();
         boolean ambiguous;
         final Set<Bucket> contexts = Collections.newSetFromMap(new IdentityHashMap<>());
         Cohort cohort;
         boolean failed;
         boolean spring;
+
+        Run(String name) {
+            own = own(name);
+        }
     }
 
-    /** Overlapping classes share evidence, including work on application worker threads. */
+    /**
+     * Test classes that overlap, directly or through others. What a thread does while it runs
+     * a test counts for that test's class; work on any other thread counts for all of them.
+     */
     private static final class Cohort {
+        final Set<String> members = new LinkedHashSet<>();
         final Set<Bucket> buckets = Collections.newSetFromMap(new IdentityHashMap<>());
-        boolean shared;
+        final int singletons = Probe.singletons;
+        /** Work without an owner, once classes overlap. */
+        Bucket unowned;
+        /**
+         * The members share everything, as threads do not tell whose work it is: a Spring
+         * context serves several classes, or one class's tests run within another's.
+         */
+        boolean mixed;
+
+        boolean shared() {
+            return unowned != null;
+        }
+    }
+
+    /** The classes running now, or null between classes. */
+    private static Cohort cohort;
+    /** Per class, the bucket of its own work, which may start before the class is reported. */
+    private static final Map<String, Bucket> OWN = new LinkedHashMap<>();
+    /** Per class, how many nodes of its test tree are in progress. */
+    private static final Map<String, Integer> OPEN = new LinkedHashMap<>();
+
+    /** A node in progress on a thread, with the bucket that thread had before. */
+    private record Frame(Object task, String name, Bucket previous) {}
+
+    private static final ThreadLocal<java.util.ArrayDeque<Frame>> FRAMES = ThreadLocal.withInitial(java.util.ArrayDeque::new);
+
+    private static synchronized Bucket own(String name) {
+        return OWN.computeIfAbsent(name, key -> new Bucket());
+    }
+
+    /** Adds a class to those running now. */
+    private static Cohort join(String name) {
+        if (cohort == null) {
+            cohort = new Cohort();
+        }
+        if (cohort.members.add(name)) {
+            Bucket own = own(name);
+            cohort.buckets.add(own);
+            OWNERS.put(own, cohort);
+        }
+        if (!cohort.shared() && cohort.members.size() > 1) {
+            parallel = true;
+            cohort.unowned = new Bucket();
+            cohort.buckets.add(cohort.unowned);
+            cohort.mixed |= !STARTING.isEmpty() || !Probe.tasks;
+            for (String member : cohort.members) {
+                Run run = RUNS.get(member);
+                cohort.mixed |= run != null && run.spring;
+            }
+            Probe.unowned = cohort.unowned;
+            if (STARTING.isEmpty()) {
+                Probe.current = Probe.PER_THREAD;
+            }
+        }
+        return cohort;
+    }
+
+    /** After the last running class, later work stays with it until the next one starts. */
+    private static void leave(String name) {
+        if (OPEN.isEmpty() && ACTIVE.isEmpty() && cohort != null) {
+            cohort.mixed |= cohort.singletons != Probe.singletons;
+            cohort = null;
+            if (Probe.current == Probe.PER_THREAD) {
+                Probe.current = own(name);
+            }
+        }
+    }
+
+    /**
+     * This thread starts a node of a class's tests, before any of the class's code runs.
+     * {@code name} is null for a node of no class; {@code within} tells that another class's
+     * node contains it.
+     */
+    static synchronized void nodeStarted(Object task, String name, boolean within) {
+        Bucket previous = Probe.OWNER.get();
+        FRAMES.get().push(new Frame(task, name, previous));
+        if (name == null) {
+            return;
+        }
+        boolean first = OPEN.merge(name, 1, Integer::sum) == 1 && !ACTIVE.containsKey(name);
+        join(name);
+        Bucket own = own(name);
+        // A thread that waits for one class may run another's tests, or a test launches tests.
+        cohort.mixed |= within || previous != null && previous != own;
+        if (first && !cohort.shared() && STARTING.isEmpty()) {
+            Probe.current = own;
+        }
+        Probe.OWNER.set(own);
+    }
+
+    static synchronized void nodeFinished(Object task) {
+        java.util.ArrayDeque<Frame> frames = FRAMES.get();
+        if (frames.stream().noneMatch(frame -> frame.task == task)) {
+            return;
+        }
+        // Frames above it ended with an exception.
+        Frame frame;
+        do {
+            frame = frames.pop();
+            Probe.OWNER.set(frame.previous);
+            if (frame.name != null && OPEN.merge(frame.name, -1, Integer::sum) == 0) {
+                OPEN.remove(frame.name);
+                leave(frame.name);
+            }
+        } while (frame.task != task);
     }
 
     private static final Map<String, Run> RUNS = new LinkedHashMap<>();
@@ -307,7 +419,7 @@ final class State {
         if (run == null || !ACTIVE.containsKey(name)) {
             return;
         }
-        if (run.ambiguous || run.cohort.shared || run.spring || Probe.current != run.own
+        if (run.ambiguous || run.cohort.shared() || run.spring || Probe.current != run.own
                 || run.cases.containsKey(method)) {
             run.ambiguous = true;
             return;
@@ -334,24 +446,19 @@ final class State {
             ACTIVE.put(name, ACTIVE.get(name) + 1);
             return;
         }
-        Cohort cohort = ACTIVE.isEmpty() ? new Cohort() : RUNS.get(ACTIVE.keySet().iterator().next()).cohort;
-        if (!ACTIVE.isEmpty()) {
-            parallel = true;
-            cohort.shared = true;
-        }
-        Run run = RUNS.computeIfAbsent(name, key -> new Run());
-        run.ambiguous |= run.cohort != null;
+        Run run = RUNS.computeIfAbsent(name, Run::new);
         // One class can execute again under another engine or launcher plan in the same JVM.
-        if (run.cohort != null && run.cohort.shared) {
-            run.contexts.addAll(run.cohort.buckets);
+        run.ambiguous |= run.cohort != null;
+        if (run.cohort != null && run.cohort.shared()) {
+            run.contexts.addAll(run.cohort.mixed ? run.cohort.buckets : Set.of(run.cohort.unowned));
         }
         FLUSHED.remove(name);
-        run.cohort = cohort;
-        cohort.buckets.add(run.own);
-        cohort.buckets.addAll(run.contexts);
-        OWNERS.put(run.own, cohort);
+        run.cohort = join(name);
+        run.cohort.buckets.addAll(run.contexts);
         ACTIVE.put(name, 1);
-        Probe.current = STARTING.isEmpty() ? run.own : STARTING.peek();
+        if (!cohort.shared()) {
+            Probe.current = STARTING.isEmpty() ? run.own : STARTING.peek();
+        }
     }
 
     static synchronized void classFinished(String name) {
@@ -371,7 +478,8 @@ final class State {
             STARTING.clear();
             // Work that outlives a class, such as messages its tests sent and did not await,
             // stays with it: tests are assumed not to depend on what earlier ones left behind.
-            Probe.current = RUNS.get(name).own;
+            Probe.current = cohort.shared() ? Probe.PER_THREAD : RUNS.get(name).own;
+            leave(name);
         }
     }
 
@@ -381,7 +489,7 @@ final class State {
                 run.failed = true;
             }
         } else {
-            RUNS.computeIfAbsent(name, key -> new Run()).failed = true;
+            RUNS.computeIfAbsent(name, Run::new).failed = true;
         }
     }
 
@@ -406,14 +514,17 @@ final class State {
         if (!STARTING.isEmpty()) {
             return STARTING.peek();
         }
+        if (cohort != null && cohort.shared()) {
+            return Probe.PER_THREAD;
+        }
         Run run = ACTIVE.isEmpty() ? null : RUNS.get(ACTIVE.keySet().iterator().next());
         return run == null ? Probe.UNATTRIBUTED : run.own;
     }
 
     private static Bucket startupBucket() {
         Bucket bucket = new Bucket();
-        if (!ACTIVE.isEmpty()) {
-            Cohort cohort = RUNS.get(ACTIVE.keySet().iterator().next()).cohort;
+        if (cohort != null) {
+            cohort.mixed = true;
             cohort.buckets.add(bucket);
             OWNERS.put(bucket, cohort);
         }
@@ -481,7 +592,7 @@ final class State {
     }
 
     static synchronized void usesContext(String testClass, Object context) {
-        Run run = RUNS.computeIfAbsent(top(testClass), key -> new Run());
+        Run run = RUNS.computeIfAbsent(top(testClass), Run::new);
         run.spring = true;
         Bucket bucket = CONTEXTS.get(context);
         if (bucket != null) {
@@ -490,12 +601,15 @@ final class State {
                 run.cohort.buckets.add(bucket);
             }
         }
+        if (run.cohort != null) {
+            run.cohort.mixed = true;
+        }
     }
 
     /** Writes the classes finished since the last flush and has {@code sieve} record them. */
     static synchronized void flush() {
         // Concurrent test plans may finish independently; their overlap evidence is not final yet.
-        if (!enabled() || !ACTIVE.isEmpty()) {
+        if (!enabled() || !ACTIVE.isEmpty() || !OPEN.isEmpty()) {
             return;
         }
         try {
@@ -552,12 +666,15 @@ final class State {
             buckets.addAll(run.contexts);
             buckets.addAll(UNCLAIMED);
             buckets.add(run.own);
+            if (run.cohort != null && run.cohort.shared()) {
+                buckets.add(run.cohort.unowned);
+            }
             buckets.add(Probe.UNATTRIBUTED);
             // A cached context initialized during overlap retains that cohort's full evidence.
             List<Bucket> pending = new ArrayList<>(buckets);
             for (int at = 0; at < pending.size(); at++) {
                 Cohort cohort = OWNERS.get(pending.get(at));
-                if (cohort != null && cohort.shared) {
+                if (cohort != null && cohort.shared() && cohort.mixed) {
                     for (Bucket bucket : cohort.buckets) {
                         if (buckets.add(bucket)) {
                             pending.add(bucket);
@@ -575,7 +692,7 @@ final class State {
             first = false;
             string(out, entry.getKey());
             // The empty key holds class-wide work. Always keep the aggregate class record.
-            boolean split = !run.cases.isEmpty() && !run.ambiguous && !run.spring && !run.cohort.shared
+            boolean split = !run.cases.isEmpty() && !run.ambiguous && !run.spring && !run.cohort.shared()
                     && run.contexts.isEmpty() && run.cases.values().stream().noneMatch(Bucket::crossedThreads);
             if (split) {
                 out.append(",\"cases\":{\"\":");
