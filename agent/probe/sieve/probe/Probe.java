@@ -123,7 +123,7 @@ public final class Probe {
     /** Marks listed directories in the recorded paths. */
     public static final String LISTED = "ls:";
 
-    /** Marks a library jar, in method names and recorded paths. */
+    /** Marks a jar, in method names and recorded paths. */
     public static final String JAR = "jar:";
 
     /** Counts for every test class: a jar whose use cannot be attributed. */
@@ -131,20 +131,14 @@ public final class Probe {
         UNATTRIBUTED.hit(id);
     }
 
-    /**
-     * Entries of a jar outside the workspace were read, as class bytes or resources. Jars the
-     * build packaged inside the workspace are project code.
-     */
+    /** Entries of a jar were read, as class bytes or resources. */
     public static void jar(Object target) {
-        String root = Probe.root;
         if (root == null || !(target instanceof java.util.zip.ZipFile zip)) {
             return;
         }
         try {
             String path = zip.getName();
-            String real = realRoot;
-            boolean inside = path.startsWith(root) || real != null && path.startsWith(real);
-            if (path.endsWith(".jar") && !inside) {
+            if (path.endsWith(".jar")) {
                 current.file(JAR + path);
             }
         } catch (Throwable error) {

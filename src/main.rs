@@ -2118,6 +2118,7 @@ fn main_result() -> Result<u8> {
         &sieve_dir,
         &workspace,
         &config.tool,
+        false,
         built,
         &unselected,
         None,

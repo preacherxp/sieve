@@ -250,10 +250,15 @@ pub(crate) struct Cost {
 /// Costs per top-level test class (binary name without nested parts): the executed
 /// `testcase` elements, since Surefire's suite totals leave out `@Nested` classes, and the
 /// outermost suite's time, which includes class setup such as starting a Spring context.
-/// Gradle reports nested classes separately; they add to their outer class.
-pub(crate) fn class_costs(workspace: &Path, tool: &str) -> Result<BTreeMap<String, Cost>> {
+/// Gradle reports nested classes separately; they add to their outer class. With `by_module`,
+/// a class outside the workspace's root module is named `module:class`.
+pub(crate) fn class_costs(
+    workspace: &Path,
+    tool: &str,
+    by_module: bool,
+) -> Result<BTreeMap<String, Cost>> {
     let mut costs: BTreeMap<String, Cost> = BTreeMap::new();
-    for (_, path) in report_files(workspace, tool)? {
+    for (prefix, path) in report_files(workspace, tool)? {
         let mut reader = Reader::from_file(&path)?;
         let mut buffer = Vec::new();
         let mut class = None;
@@ -299,7 +304,11 @@ pub(crate) fn class_costs(workspace: &Path, tool: &str) -> Result<BTreeMap<Strin
             }
             buffer.clear();
         }
-        if let Some(class) = class.filter(|c| !c.is_empty()) {
+        if let Some(mut class) = class.filter(|c| !c.is_empty()) {
+            let module = prefix.rsplit_once(':').map_or(".", |(module, _)| module);
+            if by_module && module != "." {
+                class = format!("{module}:{class}");
+            }
             let cost = costs.entry(class).or_default();
             cost.cases += cases;
             cost.seconds += seconds;

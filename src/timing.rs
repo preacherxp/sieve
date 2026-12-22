@@ -191,21 +191,15 @@ fn suite_time(xml: &str) -> Option<f64> {
     value.replace(',', "").parse().ok()
 }
 
-/// Deletes test reports, so that a run's reports are its own.
-pub fn clear_reports(workspace: &Path) -> Result<()> {
-    let folders = [
-        workspace.join("target/surefire-reports"),
-        workspace.join("target/failsafe-reports"),
-        // Gradle keeps the results of a skipped up-to-date `Test` task; without them it reruns.
-        workspace.join("build/test-results"),
-        workspace.join(crate::js::RESULTS),
-    ];
-    for dir in folders {
-        if dir.is_dir() {
-            fs::remove_dir_all(dir)?;
-        } else if dir.is_file() {
-            fs::remove_file(dir)?;
-        }
+/// Deletes the test reports of every module, so that a run's reports are its own. Gradle
+/// reruns an up-to-date `Test` task whose reports are gone.
+pub fn clear_reports(workspace: &Path, tool: &str) -> Result<()> {
+    if !crate::js::is_js(tool) {
+        return crate::reports::clear_native_reports(workspace, tool);
+    }
+    let results = workspace.join(crate::js::RESULTS);
+    if results.is_file() {
+        fs::remove_file(results)?;
     }
     Ok(())
 }
@@ -231,7 +225,7 @@ pub fn run(
     tool: &str,
     reference: bool,
 ) -> Result<Timed> {
-    clear_reports(workspace)?;
+    clear_reports(workspace, tool)?;
     let args: Vec<String> = command
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())

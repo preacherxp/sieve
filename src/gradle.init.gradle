@@ -43,7 +43,11 @@ gradle.beforeProject { p ->
     def agent = p.providers.gradleProperty('impact.agent').orNull
     p.tasks.withType(Test).configureEach { task ->
         if (agent != null) {
-            task.jvmArgs(agent)
+            task.jvmArgs(agent, "-Dsieve.module=${p.projectDir}")
+            // Gradle 9 fails a task whose tests the agent dropped, taking it for misconfigured.
+            if (task.hasProperty('failOnNoDiscoveredTests')) {
+                task.failOnNoDiscoveredTests = false
+            }
         }
         if (!enabled) {
             task.enabled = false

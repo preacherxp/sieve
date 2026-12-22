@@ -50,7 +50,7 @@ final class Transformer implements ClassFileTransformer {
     private final Path workspace;
     private final Set<String> jdk;
     private final java.util.Map<String, List<Path>> locations = new java.util.concurrent.ConcurrentHashMap<>();
-    /** Code-source location to the library jar it is, or empty. */
+    /** Code-source location to the jar it is, or empty. */
     private final java.util.Map<String, String> jars = new java.util.concurrent.ConcurrentHashMap<>();
 
     Transformer(List<Path> outputs, Path workspace, Set<String> jdk) {
@@ -116,7 +116,10 @@ final class Transformer implements ClassFileTransformer {
         }
     }
 
-    /** The real path of the jar outside the workspace a class was loaded from, or empty. */
+    /**
+     * The real path of the jar a class was loaded from, or empty. Inside the workspace, that
+     * is a class without project output: a proxy, or one a build shaded into its jar.
+     */
     private String jar(ProtectionDomain domain) {
         CodeSource source = domain == null ? null : domain.getCodeSource();
         URL location = source == null ? null : source.getLocation();
@@ -126,7 +129,7 @@ final class Transformer implements ClassFileTransformer {
         return jars.computeIfAbsent(location.toString(), key -> {
             try {
                 Path path = real(Path.of(location.toURI()));
-                boolean library = path.getFileName().toString().endsWith(".jar") && !path.startsWith(workspace);
+                boolean library = path.getFileName().toString().endsWith(".jar") && !path.startsWith(workspace.resolve(".sieve"));
                 return library ? path.toString() : "";
             } catch (java.net.URISyntaxException | RuntimeException error) {
                 return "";

@@ -119,6 +119,9 @@ impl Project {
             .unwrap();
         let value = serde_json::from_slice(&fs::read(&selection).unwrap_or_default())
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+        // Shown only when the test fails.
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         (output.status.code().unwrap(), value, self.starts() - before)
     }
 
@@ -301,6 +304,165 @@ fn test_methods_keep_ambiguous_classes_together() {
                 .count(),
             count,
             "{class}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_modules_keep_their_own_records() {
+    module_records(Project::of("projects/maven"));
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_modules_keep_their_own_records() {
+    let p = Project::gradle("projects/gradle");
+    p.edit(
+        "build.gradle",
+        "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }",
+        "",
+    );
+    module_records(p);
+}
+
+/// `checkout` depends on `pricing`; `runtime` stands alone.
+fn module_records(p: Project) {
+    let root = p.root();
+    // The same class name in two modules, and a resource that crosses the module boundary
+    // inside `pricing`'s jar.
+    let same = |module: &str, call: &str| {
+        write(
+            &root,
+            &format!("{module}/src/test/java/example/SameTest.java"),
+            format!(
+                "package example;\nimport org.junit.jupiter.api.Test;\n\
+                 class SameTest {{ @Test void same() {{ {call} }} }}\n"
+            ),
+        );
+    };
+    same("pricing", "new CurrencyLabel().label();");
+    same("checkout", "new LegacyReceipt().text();");
+    write(&root, "pricing/src/main/resources/rates.txt", "one\n");
+    write(
+        &root,
+        "checkout/src/test/java/example/RatesTest.java",
+        r#"package example;
+        import org.junit.jupiter.api.*;
+        class RatesTest {
+            @Test void rates() throws Exception {
+                try (var in = TaxRules.class.getResourceAsStream("/rates.txt")) {
+                    Assertions.assertEquals("one", new String(in.readAllBytes()).trim());
+                }
+            }
+        }"#,
+    );
+    commit(&root, "more tests");
+    let run = |label: &str| {
+        let (code, selection, starts) = p.run_with(&["--records"], &[]);
+        let tests: BTreeSet<String> = selection["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().replace("example.", ""))
+            // Starts a context by itself, which records do not follow: runs in every build.
+            .filter(|t| t != "runtime:SpringWiringIT")
+            .collect();
+        eprintln!("{label}: {tests:?}");
+        (code, tests, starts, selection)
+    };
+    let check = |label: &str, expected: &[&str]| {
+        let (code, tests, _, selection) = run(label);
+        assert_eq!(code, 0, "{label}: {selection:#}");
+        assert_eq!(tests, set(expected), "{label}: {selection:#}");
+        selection
+    };
+    let (code, all, _, first) = run("first run");
+    assert_eq!(code, 0, "{first:#}");
+    for test in ["pricing:SameTest", "checkout:SameTest", "runtime:AsyncIT"] {
+        assert!(all.contains(test), "{test}: {first:#}");
+    }
+    let total = all.len() + 1;
+    assert_eq!(first["summary"]["classes_total"], total, "{first:#}");
+    assert_eq!(run("no change").2, 0);
+
+    p.edit(
+        "pricing/src/main/java/example/CurrencyLabel.java",
+        "\"EUR\"",
+        "\"E\" + \"UR\".toString()",
+    );
+    let label = check(
+        "used only in its own module",
+        &["pricing:CurrencyLabelTest", "pricing:SameTest"],
+    );
+    assert_eq!(label["summary"]["classes_total"], total, "{label:#}");
+
+    p.edit(
+        "checkout/src/main/java/example/LegacyReceipt.java",
+        "\"receipt\"",
+        "\"rec\" + \"eipt\".toString()",
+    );
+    check(
+        "the other module's class of the same name",
+        &["checkout:ReceiptTest", "checkout:SameTest"],
+    );
+
+    p.edit(
+        "pricing/src/main/java/example/TaxRules.java",
+        "return 20;",
+        "int rate = 20; return rate;",
+    );
+    let across = check(
+        "used across modules",
+        &[
+            "checkout:CheckoutTest",
+            "checkout:ParameterizedCheckoutTest",
+            "pricing:KotlinPriceFormatterTest",
+            "pricing:PriceCalculatorTest",
+            "pricing:PriceOutcomeTest",
+            "pricing:PriceQuoteTest",
+            "pricing:TaxRulesTest",
+        ],
+    );
+    assert!(across["reasons"]["checkout:example.CheckoutTest"]
+        .as_str()
+        .unwrap()
+        .contains("example/TaxRules#percent()I"));
+
+    // A dependent module's failure is found, and stays selected until it passes.
+    p.edit("pricing/src/main/resources/rates.txt", "one", "two");
+    let (code, tests, _, broken) = run("a resource in the dependency's jar");
+    assert_ne!(code, 0, "{broken:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{broken:#}");
+    let (code, tests, _, broken) = run("the failure repeats");
+    assert_ne!(code, 0, "{broken:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{broken:#}");
+    p.edit("pricing/src/main/resources/rates.txt", "two", "one");
+    let (code, tests, _, fixed) = run("the resource is back");
+    assert_eq!(code, 0, "{fixed:#}");
+    assert!(tests.contains("checkout:RatesTest"), "{fixed:#}");
+    assert!(!tests.contains("pricing:TaxRulesTest"), "{fixed:#}");
+
+    // Without the edge in `impact.json`, code from `pricing` cannot be followed.
+    let config = root.join("impact.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value["modules"]["checkout"] = serde_json::json!([]);
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    for label in ["missing edge", "missing edge again"] {
+        p.edit(
+            "checkout/src/main/java/example/LegacyReceipt.java",
+            "\"rec\"",
+            "\"\" + \"rec\"",
+        );
+        let (code, tests, _, selection) = run(label);
+        assert_eq!(code, 0, "{label}: {selection:#}");
+        assert!(tests.contains("checkout:CheckoutTest"), "{selection:#}");
+        assert!(
+            selection["reason"]
+                .as_str()
+                .unwrap()
+                .contains("sieve refresh"),
+            "{selection:#}"
         );
     }
 }

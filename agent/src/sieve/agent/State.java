@@ -70,6 +70,8 @@ final class State {
     private static String selectionNote = "";
     private static Set<String> skip;
     private static List<String> classpath;
+    /** Jars of the class path that the build packaged inside the workspace. */
+    private static List<String> packaged = List.of();
 
     private State() {}
 
@@ -115,7 +117,8 @@ final class State {
         // Surefire's manifest-only booter jar stands in for the class path in `java.class.path`
         // on some versions, and its test class path property on others; the union covers both.
         String value = System.getProperty("java.class.path", "") + File.pathSeparator
-                + System.getProperty("surefire.test.class.path", "");
+                + System.getProperty("surefire.test.class.path", "") + File.pathSeparator
+                + System.getProperty("jdk.module.path", "");
         Path root = workspace.toAbsolutePath().normalize();
         Path real = root;
         try {
@@ -124,6 +127,7 @@ final class State {
             // The absolute path stands for it.
         }
         Set<String> jars = new TreeSet<>();
+        Set<String> inside = new TreeSet<>();
         for (String entry : value.split(File.pathSeparator)) {
             if (entry.isEmpty() || !entry.endsWith(".jar")) {
                 continue;
@@ -134,11 +138,12 @@ final class State {
             } catch (IOException ignored) {
                 // Keep the normalized path.
             }
-            if (!path.startsWith(root) && !path.startsWith(real) && Files.isRegularFile(path)) {
-                jars.add(path.toString());
+            if (Files.isRegularFile(path)) {
+                (path.startsWith(root) || path.startsWith(real) ? inside : jars).add(path.toString());
             }
         }
         classpath = List.copyOf(jars);
+        packaged = List.copyOf(inside);
         // Reading the jars here goes through the probed zip methods; park them in a bucket
         // nobody reads.
         Bucket previous = Probe.current;
@@ -524,6 +529,8 @@ final class State {
         strings(out, new ArrayList<>(DROPPED));
         out.append(",\"classpath\":");
         strings(out, jars);
+        out.append(",\"packaged\":");
+        strings(out, packaged);
         out.append(",\"tests\":[");
         boolean first = true;
         for (Map.Entry<String, Run> entry : RUNS.entrySet()) {
