@@ -22,6 +22,8 @@ type Cases = BTreeMap<String, BTreeSet<String>>;
 /// Store-wide scans need only the external inputs, not every test method's hits.
 #[derive(Deserialize)]
 struct RecordInputs {
+    #[serde(default)]
+    passed: bool,
     snapshot: String,
     #[serde(default)]
     classpath: String,
@@ -3208,12 +3210,10 @@ fn unreached_modules(
     changed: &BTreeSet<String>,
     states: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>> {
-    let Layout { workspace, config } = layout;
-    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
-    if config.build_fingerprint.as_ref() != Some(&graph) {
+    if !graph_is_current(layout)? {
         return Ok(BTreeSet::new());
     }
-    let selected = config.select(changed.clone(), "").modules;
+    let selected = layout.config.select(changed.clone(), "").modules;
     Ok(last
         .modules
         .iter()
@@ -3221,6 +3221,97 @@ fn unreached_modules(
             !selected.contains(*module) && states.get(*module) == Some(&run.state)
         })
         .map(|(module, _)| module.clone())
+        .collect())
+}
+
+/// Whether `impact.json` describes the build as it is now.
+fn graph_is_current(layout: &Layout) -> Result<bool> {
+    let Layout { workspace, config } = layout;
+    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
+    Ok(config.build_fingerprint.as_ref() == Some(&graph))
+}
+
+/// What a passing `--ci --full` run of several modules tested, for checkouts that restore its
+/// records but not its build output. Removed when a later run could contradict it.
+#[derive(Serialize, Deserialize)]
+struct Shared {
+    context: String,
+    build: String,
+    /// Content hash per path: other checkouts have other modification times.
+    tree: BTreeMap<String, String>,
+    /// [`qualified`] test names per module.
+    modules: BTreeMap<String, BTreeSet<String>>,
+}
+
+const SHARED: &str = "shared.json";
+
+/// The content part of [`tree`]'s stamps.
+fn contents(tree: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tree.iter()
+        .map(|(path, stamp)| {
+            let content = stamp.splitn(3, ':').nth(2).unwrap_or("-");
+            (path.clone(), content.to_owned())
+        })
+        .collect()
+}
+
+/// The modules, with their tests, that no change since the shared run reaches by the module
+/// graph, as in module-level selection. Files that records list count even where the tree
+/// leaves them out; build output does not exist yet and follows from the compared inputs.
+fn unreached_since_shared(
+    layout: &Layout,
+    dir: &Path,
+    shared: Shared,
+    tree: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    if !graph_is_current(layout)? {
+        return Ok(BTreeMap::new());
+    }
+    let now = contents(tree);
+    let changed = now
+        .iter()
+        .filter(|(path, content)| shared.tree.get(*path) != Some(content))
+        .map(|(path, _)| path.clone())
+        .chain(
+            shared
+                .tree
+                .keys()
+                .filter(|p| !now.contains_key(*p))
+                .cloned(),
+        )
+        .collect();
+    let mut selected = layout.config.select(changed, "").modules;
+    let built: Vec<PathBuf> = layout
+        .config
+        .modules
+        .keys()
+        .flat_map(|module| ["target", "build"].map(|name| layout.dir(module).join(name)))
+        .collect();
+    let hashes = Hashes::new(&layout.workspace);
+    for entry in fs::read_dir(dir.join("records"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let module = name.split_once("%3A").map_or(".", |(module, _)| module);
+        let unchanged = read_json::<RecordInputs>(&entry.path()).is_some_and(|record| {
+            record.passed
+                && record.files.iter().all(|(key, hash)| {
+                    let path = key
+                        .strip_prefix(LISTED)
+                        .or_else(|| key.strip_prefix(JAR))
+                        .unwrap_or(key);
+                    let path = layout.workspace.join(path);
+                    built.iter().any(|dir| path.starts_with(dir)) || hashes.of(key) == *hash
+                })
+        });
+        if !unchanged {
+            let module = layout.config.modules.keys().find(|m| encoded(m) == module);
+            selected.extend(module.cloned());
+        }
+    }
+    Ok(shared
+        .modules
+        .into_iter()
+        .filter(|(module, _)| !selected.contains(module))
         .collect())
 }
 
@@ -3856,7 +3947,24 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     });
     // The extension that keeps a Maven module's tests from starting may be in use already.
     let skippable = gradle || !crate::setup::own_maven_extensions(workspace, &extra);
+    // Only full `--ci` runs refresh the shared records; the others would record for nobody.
+    let evidence = !ci || full;
+    let shared = dir.join(SHARED);
+    let restored = match read_json::<Shared>(&shared) {
+        Some(run)
+            if !evidence
+                && run.context == context
+                && run.build == build
+                && !explicit
+                && config.must_run.is_empty()
+                && skippable =>
+        {
+            unreached_since_shared(&layout, &dir, run, &tree)?
+        }
+        _ => BTreeMap::new(),
+    };
     let quiet = match &last {
+        _ if !evidence => restored.keys().cloned().collect(),
         Some(last)
             if last.passed
                 && last.context == context
@@ -3872,8 +3980,6 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         }
         _ => BTreeSet::new(),
     };
-    // Only full `--ci` runs refresh the shared records; the others would record for nobody.
-    let evidence = !ci || full;
     let option = agent_option(
         workspace,
         &dir,
@@ -3954,6 +4060,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         .iter()
         .filter_map(|module| last_tests?.get(module))
         .flat_map(|run| run.tests.iter().cloned())
+        .chain(restored.into_values().flatten())
         .collect();
     let mut reliable = summarize(&dir, &mut selection, quiet_tests)?;
     let now = module_states(&layout, &dir)?;
@@ -3965,7 +4072,9 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
             config.modules.len()
         );
         // The build itself changed what their tests see: the next run asks their records.
-        if let Some(module) = quiet.iter().find(|m| now.get(*m) != states.get(*m)) {
+        // A checkout with nothing but records had no output to compare.
+        let mut quiet = quiet.iter().filter(|_| evidence);
+        if let Some(module) = quiet.find(|m| now.get(*m) != states.get(*m)) {
             reliable = false;
             selection.reason = format!(
                 "{}; the output of {module} changed without a source change",
@@ -4055,6 +4164,23 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     // Test failures come after compilation; other failures may come before.
     if !status.success() && failed.is_empty() {
         tested.clear();
+    }
+    let refreshed = passed && ci && full && config.modules.len() > 1;
+    if refreshed {
+        write_json(
+            &shared,
+            &Shared {
+                context: context.clone(),
+                build: build.clone(),
+                tree: contents(&tree),
+                modules: modules
+                    .iter()
+                    .map(|(module, run)| (module.clone(), run.tests.clone()))
+                    .collect(),
+            },
+        )?;
+    } else if (evidence || !status.success() || !failed.is_empty()) && shared.is_file() {
+        fs::remove_file(&shared)?;
     }
     let (tree, compiled) = compiled_tree(config, last.as_ref(), tree, status.success(), &tested);
     // Later modules still hold the output of the build inputs they were built with.

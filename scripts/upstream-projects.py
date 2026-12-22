@@ -13,7 +13,7 @@ from collections import Counter
 action, projects, name, work, archive = sys.argv[1:]
 assert action in ("record", "compare"), action
 # Records and their evidence, never run state; as in `CACHED` in tests/records.rs.
-CACHED = ["records", "snapshots", "settings", "contexts", "classpaths", "timings.json"]
+CACHED = ["records", "snapshots", "settings", "contexts", "classpaths", "timings.json", "shared.json"]
 p = next(x for x in json.load(open(projects)) if x["repo"] == name)
 root, out = os.path.join(work, "project"), os.path.join(work, "results")
 os.makedirs(out, exist_ok=True)

@@ -692,8 +692,12 @@ no change since that base, which is assumed green. New or changed invocations ru
 Tests that failed run until they pass. Explicitly requested tests (`-Dtest`,
 `-Dit.test`, Gradle's `--tests`) always run. A failed probe, uninstrumented project or changed class files retains conservative fallback. A class that failed in the build reports, or
 ran without the agent reporting it in a failed build, counts as failed, and a build whose
-test failures were ignored does not count as passing. A class with an aborted test, one
-whose assumption did not hold, counts as failed too. `--output` gives a reason for
+test failures were ignored does not count as passing. On the JUnit Platform, a test whose
+assumption did not hold is part of its class's record when another test of the class passed;
+a class without a passing test runs again every time. An assumption about something records
+do not follow, such as whether Docker runs, is not checked again until the class runs. JUnit 4
+and TestNG without the platform count unmet assumptions and skipped tests as failures.
+`--output` gives a reason for
 every test class, and lists dropped ones under `skipped`; build reports omit them.
 
 ### Multi-module builds
@@ -918,8 +922,12 @@ again next time. Without records it runs every test and keeps none. These mechan
 remove local mode's assumptions about independent tests, observed execution paths, or
 undeclared external inputs.
 
-A checkout that restores only the records has no earlier run to compare with, so it starts a
-test JVM for every module, including those that no change reaches.
+In a build of several modules, a passing `--ci --full` run also leaves `.sieve/shared.json`:
+content hashes of the sources, and the tests of each module. With it, `--ci` starts no test
+JVM for modules that no change since then reaches by the module graph, as module-level
+selection does. A changed build input, invocation or recorded file, a record of a failed test,
+or an outdated `impact.json` starts them. Keep these entries of `.sieve/` in the cache:
+`records`, `snapshots`, `settings`, `contexts`, `classpaths`, `timings.json`, `shared.json`.
 
 ## GitHub CI
 
