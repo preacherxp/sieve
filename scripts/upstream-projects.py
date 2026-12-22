@@ -60,7 +60,9 @@ def cases():
 
 def sieve(tag, *mode):
     path = os.path.join(out, tag + ".json")
-    code, seconds = run(tag, ["sieve", "run", "--workspace", root, "--executable", exe, *mode, *tasks, "--output", path, "--", *flags])
+    local = "--records" in mode  # Local mode takes native goals after `--` and never needs `clean`.
+    args = [*([p["task"]] if maven else []), *flags] if local else flags
+    code, seconds = run(tag, ["sieve", "run", "--workspace", root, "--executable", exe, *mode, *([] if local else tasks), "--output", path, "--", *args])
     count, failed = cases()
     data = json.load(open(path)) if os.path.exists(path) else {}
     return code, seconds, count, failed, data
@@ -72,11 +74,13 @@ def finish(verdict):
     b = result.get("baseline", {})
     text = f"### {name}: {verdict}\n\nBaseline {b.get('cases')} cases in {b.get('seconds')} s, modules {result.get('modules')}\n\n"
     if result["regressions"]:
-        text += "| Fix undone | Outcome | Mode | Failing classes (missed) | Selected / full cases | Selected / full s |\n|---|---|---|---|---|---|\n"
+        text += ("| Fix undone | Outcome | Mode | Failing classes (missed) | Selected / full cases | Selected / full s | Local mode | Cases | s |\n"
+                 "|---|---|---|---|---|---|---|---|---|\n")
         for r in result["regressions"]:
-            s = r.get("selected", {})
+            s, l = r.get("selected", {}), r.get("records", {})
             text += (f"| {r['sha'][:10]} {r['msg'].replace('|', '/')} | {r['outcome']} | {r.get('mode')} | {len(r.get('failed_classes', []))} ({len(r.get('missed', []))}) "
-                     f"| {s.get('cases', '-')} / {r.get('cases')} | {s.get('seconds', '-')} / {r.get('seconds')} |\n")
+                     f"| {s.get('cases', '-')} / {r.get('cases')} | {s.get('seconds', '-')} / {r.get('seconds')} "
+                     f"| {l.get('outcome', '-')} | {l.get('cases', '-')} | {l.get('seconds', '-')} |\n")
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(text)
@@ -132,5 +136,18 @@ for i, fix in enumerate(p["fixes"]):
         entry.update(mode=data.get("mode"), reason=data.get("reason"), missed=lost)
         entry["selected"] = dict(exit=code2, seconds=seconds2, cases=count2, extra=list((Counter(failed2) - Counter(failed)).elements()))
         entry["outcome"] = "MISSED" if lost else "caught" if failed == failed2 and code == code2 else "caught, outcomes differ"
+        if list(config["modules"]) == ["."]:
+            # Local mode: a green run records what each test does, then the same edit follows.
+            git("checkout", "-q", "--", ".")
+            code3, seconds3, count3, red, _ = sieve(f"fix{i}-record", "--records")
+            git("apply", "-R", "-", input=diff)
+            code4, seconds4, count4, failed4, data = sieve(f"fix{i}-records", "--records")
+            lost = list((Counter(failed) - Counter(failed4)).elements())
+            entry["records"] = dict(
+                green=dict(exit=code3, seconds=seconds3, cases=count3, failed=red[:30]), exit=code4, seconds=seconds4,
+                cases=count4, missed=lost, extra=list((Counter(failed4) - Counter(failed)).elements())[:30], reason=data.get("reason"),
+                outcome="MISSED" if lost else "not green" if code3 or red else "caught")
+            if lost:
+                entry["outcome"] = "MISSED by local mode"
     git("checkout", "-q", "--", ".")
 finish(next((r["outcome"] for r in result["regressions"] if r["outcome"] != "caught"), "caught"))

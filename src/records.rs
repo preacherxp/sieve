@@ -308,6 +308,31 @@ fn recorded_hash(workspace: &Path, key: &str) -> String {
     }
 }
 
+/// [`recorded_hash`] of each file once per command: overlapping test classes all list the
+/// same files. Only for commands that run while the workspace holds still.
+struct Hashes<'a> {
+    workspace: &'a Path,
+    known: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+impl<'a> Hashes<'a> {
+    fn new(workspace: &'a Path) -> Self {
+        Self {
+            workspace,
+            known: Default::default(),
+        }
+    }
+
+    fn of(&self, key: &str) -> String {
+        if let Some(hash) = self.known.borrow().get(key) {
+            return hash.clone();
+        }
+        let hash = recorded_hash(self.workspace, key);
+        self.known.borrow_mut().insert(key.into(), hash.clone());
+        hash
+    }
+}
+
 fn listing_hash(path: &Path) -> String {
     if path.is_dir() {
         // A listing counts; class files are left out, because component scanning is covered
@@ -877,6 +902,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
         .iter()
         .map(|(s, h)| (h.as_str(), s.as_str()))
         .collect();
+    let hashes = Hashes::new(&workspace);
     for test in raw.tests {
         let path = record_path(&dir, &test.name);
         let hash = current.test_hash(&test.name);
@@ -990,7 +1016,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
             files: files
                 .into_iter()
                 .map(|f| {
-                    let hash = recorded_hash(&workspace, &f);
+                    let hash = hashes.of(&f);
                     (f, hash)
                 })
                 .collect(),
@@ -998,7 +1024,7 @@ pub fn record(args: Vec<String>) -> Result<u8> {
             jars: used,
         };
         snapshot_used = true;
-        save_settings(&dir, &workspace, &record)?;
+        save_settings(&dir, &hashes, &record)?;
         write_json(&path, &record)?;
     }
     if snapshot_used {
@@ -1063,10 +1089,14 @@ fn listing(path: &Path) -> Vec<String> {
 
 /// Keeps the keys of each configuration file and the names of each migration directory a
 /// record read, by hash, so that a later edit can be narrowed to what it changed.
-fn save_settings(dir: &Path, workspace: &Path, record: &Record) -> Result<()> {
+fn save_settings(dir: &Path, hashes: &Hashes, record: &Record) -> Result<()> {
+    let workspace = hashes.workspace;
     for (file, hash) in &record.files {
+        if !file.starts_with(LISTED) && !settings::is_config(file) {
+            continue;
+        }
         let path = dir.join("settings").join(settings_name(hash));
-        if hash == "-" || path.is_file() || recorded_hash(workspace, file) != *hash {
+        if hash == "-" || path.is_file() || hashes.of(file) != *hash {
             continue;
         }
         if let Some(listed) = file.strip_prefix(LISTED) {
@@ -1076,9 +1106,6 @@ fn save_settings(dir: &Path, workspace: &Path, record: &Record) -> Result<()> {
                     names.into_iter().map(|n| (n, String::new())).collect();
                 write_json(&path, &names)?;
             }
-            continue;
-        }
-        if !settings::is_config(file) {
             continue;
         }
         let Ok(text) = fs::read_to_string(workspace.join(file)) else {
@@ -1593,6 +1620,7 @@ fn added(
 
 struct Decider<'a> {
     workspace: &'a Path,
+    hashes: Hashes<'a>,
     dir: PathBuf,
     current: Current,
     now: Snapshot,
@@ -1691,8 +1719,26 @@ const VOLATILE: &[&str] = &[
     "org.gradle.test.worker",
 ];
 
-/// Properties that version plugins set per commit and per dirty tree, such as jgitver's SHA.
-const VOLATILE_PREFIXES: &[&str] = &["jgitver."];
+/// Properties that jgitver and git-commit-id-maven-plugin set per commit and per dirty tree.
+/// Surefire passes Maven's project properties to the test JVM, so the first edit after a
+/// commit would otherwise invalidate every record. Other `git.*` properties still count.
+fn stamped_by_git(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "jgitver.",
+        "git.build.",
+        "git.closest.tag.",
+        "git.commit.",
+        "git.local.branch.",
+    ];
+    const NAMES: &[&str] = &[
+        "git.branch",
+        "git.dirty",
+        "git.tag",
+        "git.tags",
+        "git.total.commit.count",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// Portable records leave out the host's identity, which tests do not depend on; the JDK is
 /// checked separately. Locations inside other properties become placeholders instead.
@@ -1720,7 +1766,7 @@ fn jvm_context(workspace: &Path, dir: &Path) -> String {
         .collect();
     let ignored = |name: &str| {
         VOLATILE.contains(&name)
-            || VOLATILE_PREFIXES.iter().any(|p| name.starts_with(p))
+            || stamped_by_git(name)
             || ignored.iter().any(|p| match p.strip_suffix('*') {
                 Some(prefix) => name.starts_with(prefix),
                 None => name == *p,
@@ -1939,7 +1985,7 @@ impl Decider<'_> {
             || record
                 .files
                 .iter()
-                .any(|(path, hash)| recorded_hash(self.workspace, path) != *hash)
+                .any(|(path, hash)| self.hashes.of(path) != *hash)
         {
             return None;
         }
@@ -2066,7 +2112,7 @@ impl Decider<'_> {
                 || constructed && !current.plain(class, &self.now)
         };
         for (file, hash) in &record.files {
-            if recorded_hash(self.workspace, file) == *hash {
+            if self.hashes.of(file) == *hash {
                 continue;
             }
             let reach = self
@@ -2277,6 +2323,7 @@ pub fn decide(args: Vec<String>) -> Result<u8> {
         .collect();
     let mut decider = Decider {
         workspace: &workspace,
+        hashes: Hashes::new(&workspace),
         dir: dir.clone(),
         current,
         now,
@@ -3897,6 +3944,16 @@ mod tests {
         assert!(temp.path().join("execution.lock").is_file());
         assert!(execution_guard(temp.path(), "session").is_err());
         assert!(execution_guard(temp.path(), "").unwrap().is_some());
+    }
+
+    #[test]
+    fn only_generated_git_properties_are_volatile() {
+        for name in ["git.dirty", "git.commit.id.describe-short", "jgitver.x"] {
+            assert!(stamped_by_git(name), "{name}");
+        }
+        for name in ["git.url", "git.executable", "git.commit", "app.git.dirty"] {
+            assert!(!stamped_by_git(name), "{name}");
+        }
     }
 
     #[test]
