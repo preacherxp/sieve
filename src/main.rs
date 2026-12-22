@@ -178,7 +178,10 @@ struct Selection {
 
 impl Config {
     fn read(workspace: &Path) -> Result<Self> {
-        let config: Self = serde_json::from_slice(&fs::read(workspace.join("impact.json"))?)?;
+        let path = workspace.join("impact.json");
+        let json = fs::read(&path)
+            .map_err(|error| format!("{}: {error}; run sieve init", path.display()))?;
+        let config: Self = serde_json::from_slice(&json)?;
         config.validate(workspace)?;
         Ok(config)
     }
