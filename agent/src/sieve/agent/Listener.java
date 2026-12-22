@@ -55,8 +55,13 @@ public final class Listener implements TestExecutionListener {
             return;
         }
         String name = owner(id);
-        if (result.getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
+        TestExecutionResult.Status status = result.getStatus();
+        if (status == TestExecutionResult.Status.ABORTED && name != null) {
+            State.aborted(State.top(name));
+        } else if (status != TestExecutionResult.Status.SUCCESSFUL) {
             State.failed(name == null ? null : State.top(name));
+        } else if (!id.isContainer() && name != null) {
+            State.succeeded(State.top(name));
         }
         // Parameterized and repeated tests are containers too, with a method source.
         if (id.isContainer() && id.getSource().orElse(null) instanceof ClassSource c) {

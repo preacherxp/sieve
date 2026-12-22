@@ -11,7 +11,33 @@ public final class Probe {
     /** Everything not attributed to a test class or a context startup. */
     public static final Bucket UNATTRIBUTED = new Bucket();
 
-    public static volatile Bucket current = UNATTRIBUTED;
+    private static volatile Bucket current = UNATTRIBUTED;
+
+    /** The methods {@link #current} has, or {@link #ASK_THREAD} while each thread has its own. */
+    private static volatile boolean[] seen = UNATTRIBUTED.seen();
+
+    private static final boolean[] ASK_THREAD = new boolean[0];
+
+    public static Bucket current() {
+        return current;
+    }
+
+    /** Both change under one lock: methods seen by one bucket must not count for another. */
+    public static void switchTo(Bucket bucket) {
+        synchronized (Probe.class) {
+            current = bucket;
+            seen = bucket == PER_THREAD ? ASK_THREAD : bucket.seen();
+        }
+    }
+
+    /** The bucket needed a larger array. */
+    static void grown(Bucket bucket) {
+        synchronized (Probe.class) {
+            if (current == bucket && bucket != PER_THREAD) {
+                seen = bucket.seen();
+            }
+        }
+    }
 
     /** As {@link #current}: test classes overlap, and each thread has its own bucket. */
     public static final Bucket PER_THREAD = new Bucket();
@@ -19,7 +45,18 @@ public final class Probe {
     /** The bucket of the test class whose test this thread runs. */
     private static final ThreadLocal<Bucket> OWNER = new ThreadLocal<>();
 
-    private record Slot(Thread thread, Bucket owner) {}
+    private static final class Slot {
+        final Thread thread;
+        final Bucket owner;
+        /** The methods the owner has; only the thread itself uses it. */
+        boolean[] seen;
+
+        Slot(Thread thread, Bucket owner) {
+            this.thread = thread;
+            this.owner = owner;
+            seen = owner.seen();
+        }
+    }
 
     /**
      * Copies of {@link #OWNER}, faster to read. Only a thread writes its own, and only while it
@@ -29,7 +66,7 @@ public final class Probe {
 
     public static Bucket owner() {
         Thread thread = Thread.currentThread();
-        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        int at = ThreadKey.of(thread) & SLOTS.length - 1;
         Slot slot = SLOTS[at];
         if (slot != null && slot.thread == thread) {
             return slot.owner;
@@ -44,7 +81,7 @@ public final class Probe {
     public static void own(Bucket bucket) {
         OWNER.set(bucket);
         Thread thread = Thread.currentThread();
-        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        int at = ThreadKey.of(thread) & SLOTS.length - 1;
         Slot slot = SLOTS[at];
         if (bucket != null) {
             SLOTS[at] = new Slot(thread, bucket);
@@ -191,8 +228,31 @@ public final class Probe {
         hook(Hooks::flush);
     }
 
+    /** In every project method, and short, so that the JIT still inlines the smallest ones. */
     public static void hit(int id) {
-        bucket().hit(id);
+        boolean[] seen = Probe.seen;
+        if (seen == ASK_THREAD) {
+            Thread thread = Thread.currentThread();
+            Slot slot = SLOTS[ThreadKey.of(thread) & SLOTS.length - 1];
+            if (slot == null || slot.thread != thread) {
+                first(id);
+                return;
+            }
+            seen = slot.seen;
+        }
+        if (id >= seen.length || !seen[id]) {
+            first(id);
+        }
+    }
+
+    private static void first(int id) {
+        Bucket bucket = bucket();
+        bucket.hit(id);
+        Thread thread = Thread.currentThread();
+        Slot slot = SLOTS[ThreadKey.of(thread) & SLOTS.length - 1];
+        if (slot != null && slot.thread == thread && slot.owner == bucket) {
+            slot.seen = bucket.seen();
+        }
     }
 
     // Library use is class-wide, including the Gradle worker's own background traffic.
@@ -220,7 +280,7 @@ public final class Probe {
                 Bucket bucket = SINGLETONS.get(factory);
                 if (bucket != null) {
                     singletons++;
-                    current = bucket;
+                    switchTo(bucket);
                     set = bucket;
                 }
             }
@@ -240,7 +300,7 @@ public final class Probe {
         try {
             Object set = SET.get().poll();
             if (set != null && set != NOTHING && current == set) {
-                current = previous;
+                switchTo(previous);
             }
         } catch (Throwable error) {
             failed(error);
