@@ -389,6 +389,10 @@ the first broken module.
 
 CI records skipped tests for 31 of the 32 fixes and took less time than class level for 27.
 In total they ran 61% of the full suites' cases in 75% of the time; class level took 94%.
+A [second run](https://github.com/preacherxp/sieve/actions/runs/51089521987) of the same code
+caught all 32 again with the same share of cases, but CI records took 86% of the time. Without
+agrona the two runs took 71% and 72%. In the second run the Gradle plugin portal did not serve a
+plugin to mock-oauth2-server's setup, and that project passed when its jobs were repeated.
 
 Where records save little:
 
@@ -398,8 +402,8 @@ Where records save little:
 - json-schema-validator: a few classes hold most of its cases, and the fixes reach them.
 - agrona: a JUnit 4 suite of 17,900 generated cases from a library runs every time, as no
   probed method shows which class it tests. Its build also downloads the Zig compiler in every
-  fresh clone. That is the likely reason for one CI run of 95 s; the same fix took 22 s in the
-  run before.
+  fresh clone, which only the CI records' seconds include. Its six CI runs took 25 to 130 s,
+  and in each the test JVM started about 5 s before the end.
 
 Class level saves little where the fixes sit in code most tests reach. mybatis/spring wires
 the changed class in a Spring XML file, and `java.policy` in commons-lang names test classes
