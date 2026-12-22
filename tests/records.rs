@@ -576,7 +576,7 @@ fn gradle_testng_classes_have_records() {
     p.edit(
         "build.gradle",
         "'junit:junit:4.13.2' }",
-        "'org.testng:testng:7.11.0' }\ntest { useTestNG() }",
+        "'org.testng:testng:7.11.0' }\ntest { useTestNG(); jvmArgs = ['-Dassigned=true'] }",
     );
     testng(p);
 }
