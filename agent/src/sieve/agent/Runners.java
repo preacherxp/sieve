@@ -98,7 +98,7 @@ final class Runners implements Hooks {
         Class<?> type = active() ? tested(runner) : null;
         if (type != null) {
             String name = State.top(type.getName());
-            State.nodeStarted(runner, name, false);
+            State.nodeStarted(runner, name, List.of());
             State.classStarted(name);
         }
     }
@@ -135,10 +135,20 @@ final class Runners implements Hooks {
         }
     }
 
-    /** The class a runner tests, or null for a suite put together by the build tool. */
+    /**
+     * The class a runner tests, or null for a suite put together by the build tool and for an
+     * object that only helps a runner, such as those of Mockito.
+     */
     private static Class<?> tested(Object runner) {
         if (runner instanceof Class<?> type) {
             return type;
+        }
+        Class<?> type = runner.getClass();
+        while (type != null && !type.getName().equals("org.junit.runner.Runner")) {
+            type = type.getSuperclass();
+        }
+        if (type == null) {
+            return null;
         }
         Object description = call(runner, "org.junit.runner.Runner", "getDescription");
         return description == null ? null : (Class<?>) call(description, "org.junit.runner.Description", "getTestClass");
