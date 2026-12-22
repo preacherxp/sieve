@@ -1,6 +1,6 @@
 # Adopting local mode on a service
 
-Local mode gives developers on a single-module Maven or Gradle service short feedback loops: after
+Local mode gives developers on a Maven or Gradle project short feedback loops: after
 an edit, `sieve run --records` runs only the test classes whose recorded behavior the edit can
 change, and it starts no build at all when nothing changed since the last green run. This
 guide takes a service from zero to measured. The mechanics are described in the
@@ -8,11 +8,11 @@ guide takes a service from zero to measured. The mechanics are described in the
 
 ## Check the prerequisites
 
-- One Maven or Gradle module (`modules: {".": []}`), JUnit Platform tests, and a test JVM
+- Maven or Gradle, tests on JUnit 4, JUnit Platform or TestNG 6.9.10+, and a test JVM
   on Java 17 or newer. On an older test JVM the agent stays inactive and every test runs.
 - Surefire and Failsafe on their default class loader (`useSystemClassLoader` not set to
-  `false`). Concurrent classes are supported: overlapping classes share evidence and
-  rerun together when that evidence changes; nonoverlapping groups retain precision.
+  `false`). Concurrent classes are supported; [what they
+  share](reference.md#tests-that-run-in-parallel) reruns together.
 - A `sieve` with the agent: the release binary from `install.sh` (see the README), or
   `cargo install --git https://github.com/preacherxp/sieve --locked` on a machine whose
   `JAVA_HOME` (or `SIEVE_JAVA_HOME`) points to JDK 17+.
@@ -20,7 +20,7 @@ guide takes a service from zero to measured. The mechanics are described in the
 ## Switch it on
 
 Local mode is opt-in. Use `sieve run --records` to try it without configuration on a
-single-module Maven project. For Gradle or shared configuration, run `sieve init` once
+single-module Maven project. For Gradle, several modules or shared configuration, run `sieve init` once
 and review its generated configuration. Keep `"records": true`
 out of the committed configuration so normal CI commands retain static selection.
 Add local-mode inputs to the generated `impact.json` without replacing its module graph

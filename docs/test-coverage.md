@@ -328,8 +328,7 @@ for parallel CI. No speed percentage should be inferred from test counts alone.
   coverage/analysis plugins. BUILD-12 now includes five native engine/provider cases,
   with passing baselines, irrelevant edits, and independently confirmed planted failures
   on Temurin 22.0.2/Maven 3.9.16. Runtime records are active for JUnit 6, Spock, Kotest,
-  and TestNG through Surefire 3.6; legacy TestNG runs conservatively with an inactive
-  diagnostic. Unusual suite-name accounting and other build-tool combinations remain P2.
+  and TestNG, both through Surefire 3.6 and its own provider. Unusual suite-name accounting and other build-tool combinations remain P2.
 - PERF-01..09 are workload categories, not a claim of completed measurements.
   This repository supplies localized/shared/docs fixtures and actual CI job costs.
   Many-module/large-single-module workloads, cold image/dependency caches, native

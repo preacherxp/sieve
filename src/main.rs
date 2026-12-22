@@ -55,7 +55,7 @@ struct Config {
     /// sources with the ones generated at the comparison base (Maven only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     generated: Vec<String>,
-    /// Local mode for single-module Maven projects: `run` loads the agent into the test JVM,
+    /// Local mode for Maven and Gradle projects: `run` loads the agent into the test JVM,
     /// which keeps test records and drops the test classes whose records are unchanged.
     /// Enabled only by `"records": true` or an explicit `run --records`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1450,7 +1450,7 @@ fn main_result() -> Result<u8> {
                   sieve fixtures <list|prepare|apply|check-selection|reports|verify|benchmark>\n\
                   sieve --version\n\n\
                   Local mode requires `run --records` or impact.json with records: true\n\
-                  (single-module Maven or Gradle, test JVM on Java 17+; the first run records every test).\n\
+                  (Maven or Gradle, test JVM on Java 17+; the first run records every test).\n\
                   --observe runs the native full task graph once and records the frozen proposal in --output.\n\
                   --task preserves explicit native goals/tasks, including non-test work on NONE.\n\
                   --receipt records successful executions; --remaining reuses them only at identical inputs.\n\

@@ -464,7 +464,7 @@
               <p>Opt-in: <code>"class_level": true</code>. The extra compile can outweigh savings in cheap suites.</p>
               <dl><dt>Evidence</dt><dd>Bytecode of the revision under test</dd><dt>Narrows</dt><dd>Test classes</dd><dt>Code</dt><dd><code>classes.rs</code>, <code>generated.rs</code></dd></dl></article>
             <article class="card"><span class="idx">iii</span><h3>Local mode</h3>
-              <p>Opt-in: <code>sieve run --records</code> or <code>"records": true</code>. Single-module Maven or Gradle; <code>--ci</code> shares records through the CI cache.</p>
+              <p>Opt-in: <code>sieve run --records</code> or <code>"records": true</code>. Maven or Gradle; <code>--ci</code> shares records through the CI cache.</p>
               <dl><dt>Evidence</dt><dd>Runtime records of earlier passing runs</dd><dt>Narrows</dt><dd>Test classes</dd><dt>Code</dt><dd><code>records.rs</code>, <code>agent/</code></dd></dl></article>
           </div>
           <p>A configured <code>run</code> without a base selects <code>ALL</code> unless local mode is enabled.
@@ -687,7 +687,7 @@
         <section class="sec" id="local" aria-labelledby="h6s">
           <div class="sec-head"><span class="num">06</span><h2 id="h6s">Local mode</h2>
             <p class="kicker">Static analysis runs every Spring context test for any component edit. Runtime records narrow that
-              on developer machines and, with <code>--ci</code>, in CI: single-module Maven or Gradle, Java 17+ test JVM, one build start. Opt in with
+              on developer machines and, with <code>--ci</code>, in CI: Maven or Gradle, Java 17+ test JVM, one build start. Opt in with
               <code class="nw">sieve run --records</code> or <code>"records": true</code>.
               <a href="../docs/adr/0001-record-runtime-evidence-for-context-tests.md">ADR 0001</a> ·
               <a href="../docs/adr/0002-select-tests-inside-the-test-jvm.md">ADR 0002</a> ·

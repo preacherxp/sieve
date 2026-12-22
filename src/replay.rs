@@ -10,7 +10,7 @@ const USAGE: &str = "sieve replay --workspace PATH [--commits N] [--run | --walk
     --run executes the full suite and the selection on every commit from clean trees and\n\
     reports missed failures and inconclusive builds (exit 1); --plant also plants a bug in\n\
     changed main code when the full suite passed, so a selection that misses it fails.\n\
-    --walk (local mode, single-module Maven or Gradle) applies the commits in order to one working\n\
+    --walk (local mode, Maven or Gradle) applies the commits in order to one working\n\
     tree, carrying test records and build output forward, and compares `sieve run` with a\n\
     native full build; --plant requires a passing full reference here too.\n\
     JSON goes to stdout or --output FILE. A readable report goes to stderr and, with\n\
@@ -720,10 +720,8 @@ fn walk(
 ) -> Result<u8> {
     // The walk measures local mode, whether or not the project has switched it on yet.
     let mut config: Config = serde_json::from_value(serde_json::to_value(config)?)?;
-    if !matches!(config.tool.as_str(), "maven" | "gradle") || config.modules.keys().ne(["."]) {
-        return Err(
-            "--walk needs a single-module Maven or Gradle project; use --run otherwise".into(),
-        );
+    if !matches!(config.tool.as_str(), "maven" | "gradle") {
+        return Err("--walk needs a Maven or Gradle project; use --run otherwise".into());
     }
     config.records = Some(true);
     let config = &config;
