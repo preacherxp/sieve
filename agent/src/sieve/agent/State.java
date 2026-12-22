@@ -67,7 +67,7 @@ final class State {
         Bucket unowned;
         /**
          * The members share everything, as threads do not tell whose work it is: a Spring
-         * context serves several classes, or one class's tests run within another's.
+         * context serves several classes, or a thread runs one class's tests during another's.
          */
         boolean mixed;
 
@@ -80,6 +80,8 @@ final class State {
     private static Cohort cohort;
     /** Per class, the bucket of its own work, which may start before the class is reported. */
     private static final Map<String, Bucket> OWN = new LinkedHashMap<>();
+    /** Per class whose tests ran within others, the buckets of those. */
+    private static final Map<String, Set<Bucket>> HOSTS = new LinkedHashMap<>();
     /** Per class, how many nodes of its test tree are in progress. */
     private static final Map<String, Integer> OPEN = new LinkedHashMap<>();
 
@@ -132,11 +134,11 @@ final class State {
 
     /**
      * This thread starts a node of a class's tests, before any of the class's code runs.
-     * {@code name} is null for a node of no class; {@code within} tells that another class's
-     * node contains it.
+     * {@code name} is null for a node of no class; {@code within} are the classes that the
+     * named one contains here, whose tests count for both.
      */
-    static synchronized void nodeStarted(Object task, String name, boolean within) {
-        Bucket previous = Probe.OWNER.get();
+    static synchronized void nodeStarted(Object task, String name, List<String> within) {
+        Bucket previous = Probe.owner();
         FRAMES.get().push(new Frame(task, name, previous));
         if (name == null) {
             return;
@@ -144,12 +146,15 @@ final class State {
         boolean first = OPEN.merge(name, 1, Integer::sum) == 1 && !ACTIVE.containsKey(name);
         join(name);
         Bucket own = own(name);
+        for (String inner : within) {
+            HOSTS.computeIfAbsent(inner, key -> Collections.newSetFromMap(new IdentityHashMap<>())).add(own);
+        }
         // A thread that waits for one class may run another's tests, or a test launches tests.
-        cohort.mixed |= within || previous != null && previous != own;
+        cohort.mixed |= previous != null && previous != own;
         if (first && !cohort.shared() && STARTING.isEmpty()) {
             Probe.current = own;
         }
-        Probe.OWNER.set(own);
+        Probe.own(own);
     }
 
     static synchronized void nodeFinished(Object task) {
@@ -161,7 +166,7 @@ final class State {
         Frame frame;
         do {
             frame = frames.pop();
-            Probe.OWNER.set(frame.previous);
+            Probe.own(frame.previous);
             if (frame.name != null && OPEN.merge(frame.name, -1, Integer::sum) == 0) {
                 OPEN.remove(frame.name);
                 leave(frame.name);
@@ -666,6 +671,7 @@ final class State {
             buckets.addAll(run.contexts);
             buckets.addAll(UNCLAIMED);
             buckets.add(run.own);
+            buckets.addAll(HOSTS.getOrDefault(entry.getKey(), Set.of()));
             if (run.cohort != null && run.cohort.shared()) {
                 buckets.add(run.cohort.unowned);
             }

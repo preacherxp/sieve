@@ -20,6 +20,6 @@ Records now belong to a module and a test class. The test JVM reports its module
 
 - Work on threads without a test counts for every overlapping class. Suites that do most work in pools or servers gain little.
 - `ForkJoinTask.doExec` sets the owner aside: a test that waits for a fork/join task may run another test's task, and would otherwise hide it from the class that needs it.
-- Spring contexts, suites, nested launchers and frameworks without per-thread hooks keep the earlier sharing within an overlapping group.
+- Spring contexts, nested launchers and frameworks without per-thread hooks keep the earlier sharing within an overlapping group.
 - A module dependency missing from `impact.json` shows up as a class from an unexpected module. It discards the evidence instead of leaving a stale skip possible.
 - The hooks use names inside JUnit, Surefire, Gradle and TestNG. A version without them runs every test, or shares evidence, but never skips on missing evidence.

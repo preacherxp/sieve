@@ -17,7 +17,28 @@ public final class Probe {
     public static final Bucket PER_THREAD = new Bucket();
 
     /** The bucket of the test class whose test this thread runs. */
-    public static final ThreadLocal<Bucket> OWNER = new ThreadLocal<>();
+    private static final ThreadLocal<Bucket> OWNER = new ThreadLocal<>();
+
+    private record Slot(Thread thread, Bucket owner) {}
+
+    /** Copies of {@link #OWNER}, several times faster to read. Only a thread writes its own. */
+    private static final Slot[] SLOTS = new Slot[1024];
+
+    public static Bucket owner() {
+        Thread thread = Thread.currentThread();
+        int at = System.identityHashCode(thread) & SLOTS.length - 1;
+        Slot slot = SLOTS[at];
+        if (slot == null || slot.thread != thread) {
+            SLOTS[at] = slot = new Slot(thread, OWNER.get());
+        }
+        return slot.owner;
+    }
+
+    public static void own(Bucket bucket) {
+        OWNER.set(bucket);
+        Thread thread = Thread.currentThread();
+        SLOTS[System.identityHashCode(thread) & SLOTS.length - 1] = new Slot(thread, bucket);
+    }
 
     /** Fork/join tasks report themselves, so that a waiting thread's help is not its own work. */
     public static volatile boolean tasks;
@@ -28,16 +49,19 @@ public final class Probe {
 
     /** A thread runs any queued task while it waits for one: whose work it is, is unknown. */
     public static void taskStarted() {
-        Bucket owner = OWNER.get();
+        Bucket owner = owner();
         ASIDE.get().push(owner == null ? NOTHING : owner);
         if (owner != null) {
-            OWNER.set(null);
+            own(null);
         }
     }
 
     public static void taskFinished() {
         Object owner = ASIDE.get().poll();
-        OWNER.set(owner instanceof Bucket bucket ? bucket : null);
+        Bucket previous = owner instanceof Bucket bucket ? bucket : null;
+        if (owner() != previous) {
+            own(previous);
+        }
     }
 
     /** Counts singleton creations, whose work moves to their context's bucket. */
@@ -51,7 +75,7 @@ public final class Probe {
         if (bucket != PER_THREAD) {
             return bucket;
         }
-        bucket = OWNER.get();
+        bucket = owner();
         return bucket != null ? bucket : unowned;
     }
 

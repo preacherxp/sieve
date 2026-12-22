@@ -323,6 +323,14 @@ fn gradle_modules_keep_their_own_records() {
         "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }",
         "",
     );
+    // Kotlin may not have a target for the newest JDK yet.
+    let properties = p.root().join("gradle.properties");
+    let text = fs::read_to_string(&properties).unwrap();
+    fs::write(
+        properties,
+        text + "\nkotlin.jvm.target.validation.mode=warning\n",
+    )
+    .unwrap();
     module_records(p);
 }
 
@@ -895,6 +903,77 @@ class IndependentTest {
         names(&failed["tests"]),
         set(&["FirstTest", "SecondTest"]),
         "{failed:#}"
+    );
+}
+
+/// The stored record of a test class in the package `example`.
+fn record(p: &Project, test: &str) -> Value {
+    let path = p.root().join(format!(".sieve/records/example.{test}.json"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// A subclass runs the `@Nested` tests of its base class, which JUnit reports as the base's.
+#[test]
+#[ignore = "requires Java 17+ and Maven with the single-module fixture's dependencies"]
+fn records_tell_parallel_subclasses_with_inherited_nested_tests_apart() {
+    let p = Project::of("projects/single-maven");
+    fs::remove_dir_all(p.root().join("src")).unwrap();
+    write(
+        &p.root(),
+        "impact.json",
+        r#"{"tool":"maven","modules":{".":[]},"records":true}"#,
+    );
+    write(
+        &p.root(),
+        "src/test/resources/junit-platform.properties",
+        "junit.jupiter.execution.parallel.enabled=true\njunit.jupiter.execution.parallel.mode.default=concurrent\n",
+    );
+    let class = |dir: &str, name: &str, body: &str| {
+        write(
+            &p.root(),
+            &format!("src/{dir}/java/example/{name}.java"),
+            format!("package example;\nimport org.junit.jupiter.api.*;\n{body}\n"),
+        );
+    };
+    write(
+        &p.root(),
+        "src/main/java/example/Shapes.java",
+        "package example;\npublic class Shapes {\n\
+         public static int circle() { return 1; }\n\
+         public static int square() { return 1; }\n\
+         public static int line() { return 0; }\n}\n",
+    );
+    class(
+        "test",
+        "ShapeTest",
+        "abstract class ShapeTest {\nabstract int value();\n\
+         @Test void own() { Assertions.assertNotNull(this); }\n\
+         @Nested class Inherited { @Test void positive() { Assertions.assertTrue(value() > 0); } }\n}",
+    );
+    let shape = |name: &str, method: &str| {
+        class(
+            "test",
+            name,
+            &format!(
+                "class {name} extends ShapeTest {{ int value() {{ return Shapes.{method}(); }} }}"
+            ),
+        );
+    };
+    shape("CircleTest", "circle");
+    shape("SquareTest", "square");
+    p.expect("first run", &["ShapeTest", "CircleTest", "SquareTest"]);
+    assert_eq!(p.run(&[]).2, 0, "no change");
+    let circle = record(&p, "CircleTest");
+    let circle = circle["methods"].as_object().unwrap();
+    assert!(circle.contains_key("example/Shapes#circle()I"));
+    assert!(!circle.contains_key("example/Shapes#square()I"));
+    // A new subclass with a failing inherited test, while the base class is unchanged.
+    shape("LineTest", "line");
+    let (code, selection, _) = p.run(&[]);
+    assert_ne!(code, 0, "{selection:#}");
+    assert!(
+        names(&selection["tests"]).contains("LineTest"),
+        "{selection:#}"
     );
 }
 

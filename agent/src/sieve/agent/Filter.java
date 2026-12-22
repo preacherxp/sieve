@@ -1,5 +1,6 @@
 package sieve.agent;
 
+import java.util.List;
 import java.util.Set;
 import org.junit.platform.engine.FilterResult;
 import org.junit.platform.engine.TestDescriptor;
@@ -10,8 +11,8 @@ import org.junit.platform.launcher.PostDiscoveryFilter;
 
 /**
  * Drops the test classes whose records show that no change can affect them. JUnit removes only
- * excluded leaves, so tests are matched by the class that declares them, and emptied classes
- * are pruned.
+ * excluded leaves, so tests are matched by the classes that contain them, all of which must be
+ * unchanged, and emptied classes are pruned.
  */
 public final class Filter implements PostDiscoveryFilter {
     @Override
@@ -23,8 +24,9 @@ public final class Filter implements PostDiscoveryFilter {
             if (name != null && State.enabled()) {
                 String top = State.top(name);
                 Set<String> skip = State.skip();
-                if (skip.contains(top)) {
-                    State.dropped(top);
+                List<String> classes = skip.contains(top) ? Nodes.classes(descriptor) : List.of(top);
+                if (skip.containsAll(classes)) {
+                    classes.forEach(State::dropped);
                     return FilterResult.excluded("sieve: unchanged test record");
                 }
                 if (State.testMethods() && source instanceof MethodSource m && name.equals(top)) {

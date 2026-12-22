@@ -730,11 +730,13 @@ nothing tells whose work it is; that includes fork/join tasks, which any waiting
 run. The whole group shares all evidence when
 
 - a Spring context starts or serves tests in it;
-- the tests of one class run inside another's: suites, inherited `@Nested` classes, tests
-  that launch tests, and JUnit's worker thread pool;
+- a thread runs one class's tests during another's: tests that launch tests, and JUnit's
+  worker thread pool;
 - the threads carry no class: TestNG, JUnit 4 with `parallel` set to methods, and Vintage.
 
-A relevant change then reruns the whole group; separate groups can still be skipped.
+A relevant change then reruns the whole group; separate groups can still be skipped. A
+suite shares evidence with the classes it runs, and a base class with the subclasses that
+inherit its `@Nested` tests.
 A thread that runs a test is assumed not to do another test's work outside fork/join.
 
 ### Individual test methods
@@ -933,7 +935,7 @@ The repository runs these checks on pushes, pull requests, and manual runs:
    configuration-cache checks; a samples job per tool runs the native sample mutations.
    On pull requests the Maven samples job also checks the pinned Apache Commons Text
    regression against both the ordinary and deliberately broken selectors.
-   The local-mode record checks run in three shards (`scripts/ci-records-shard.sh`).
+   The local-mode record checks run in four shards (`scripts/ci-records-shard.sh`).
 4. **All tests:** separate Maven and Gradle jobs execute the full suite on the same
    revision, in parallel with the selected stage. Six Testcontainers tests also run on every
    CI event.
