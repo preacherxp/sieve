@@ -1,6 +1,7 @@
 name: Upstream projects
 # Undoes real bug fixes in pinned open-source projects and checks that Sieve still runs the
-# failing tests. Jobs run third-party builds: no secrets, no caches, a read-only token.
+# failing tests. Records for `sieve run --ci` come from another runner, as from a CI cache.
+# Jobs run third-party builds: no secrets, no caches, a read-only token.
 on:
   workflow_dispatch:
   schedule:
@@ -40,36 +41,41 @@ jobs:
           name: sieve
           path: target/release/sieve
           retention-days: 1
-  project:
-    name: ${{ matrix.repo }}
+  record:
+    name: ${{ matrix.repo }} (records)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
+    strategy: &projects
       fail-fast: false
       matrix:
         repo: ${{ fromJSON(needs.build.outputs.repos) }}
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - &java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: |
             17
             25
             21
-      - uses: actions/download-artifact@v4
+      - &sieve
+        uses: actions/download-artifact@v4
         with:
           name: sieve
           path: ${{ runner.temp }}/bin
-      - name: Undo real fixes and compare selected with full runs
+      - &prepare
+        name: Prepare Sieve and the artifact mirrors
         env:
           REPO: ${{ matrix.repo }}
         run: |
           chmod +x "$RUNNER_TEMP/bin/sieve"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "ARTIFACT=${REPO//\//__}" >> "$GITHUB_ENV"
           # Google's mirror of Maven Central avoids the HTTP 429 answers shared runners get.
           mkdir -p ~/.m2
           echo '<settings><mirrors><mirror><id>gcs</id><mirrorOf>central</mirrorOf><url>https://maven-central.storage-download.googleapis.com/maven2/</url></mirror></mirrors></settings>' > ~/.m2/settings.xml
@@ -91,8 +97,39 @@ jobs:
               mirror(repositories)
           }
           EOF
-          echo "ARTIFACT=${REPO//\//__}" >> "$GITHUB_ENV"
-          python3 scripts/upstream-projects.py fixtures/upstream/projects.json "$REPO" "$RUNNER_TEMP/upstream"
+      - name: Record every test
+        env:
+          REPO: ${{ matrix.repo }}
+        run: python3 scripts/upstream-projects.py record fixtures/upstream/projects.json "$REPO" "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/records.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: records-${{ env.ARTIFACT }}
+          path: |
+            ${{ runner.temp }}/records.tar.gz
+            ${{ runner.temp }}/upstream/results/
+          retention-days: 14
+  project:
+    name: ${{ matrix.repo }}
+    needs: [build, record]
+    # A red recording must not hide how the other selections do.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy: *projects
+    steps:
+      - *checkout
+      - *java
+      - *sieve
+      - *prepare
+      - uses: actions/download-artifact@v4
+        with:
+          name: records-${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/records
+      - name: Undo real fixes and compare selected with full runs
+        env:
+          REPO: ${{ matrix.repo }}
+        run: python3 scripts/upstream-projects.py compare fixtures/upstream/projects.json "$REPO" "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/records/records.tar.gz"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

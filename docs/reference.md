@@ -915,6 +915,9 @@ runs never match each other. `--ci --full` runs every test and refreshes this ex
 record set. These mechanics do not remove local mode's assumptions about independent
 tests, observed execution paths, or undeclared external inputs.
 
+A checkout that restores only the records has no earlier run to compare with, so it starts a
+test JVM for every module, including those that no change reaches.
+
 ## GitHub CI
 
 The repository runs these checks on pushes, pull requests, and manual runs:
@@ -947,7 +950,9 @@ and no secrets for pull requests.
 
 The weekly/manual `upstream-projects.yml` workflow undoes 32 real bug fixes in 12 pinned
 open-source projects and requires the selected run to fail the same test cases as the
-full run ([results](test-coverage.md#upstream-projects-2026-12-22)). Its jobs run
+full run ([results](test-coverage.md#upstream-projects-2026-12-22)). For each project, one
+runner also records every test with `run --ci --full`, and another restores those records
+into a fresh clone per fix for `run --ci`; a failure that this misses fails the job. Its jobs run
 third-party builds with a read-only token, no secrets and no caches.
 
 The weekly/manual `fixtures.yml` workflow also validates installation and runs every
