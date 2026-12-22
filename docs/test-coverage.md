@@ -361,35 +361,45 @@ build a docs-only run must clear the reports without rebuilding.
 revisions](../fixtures/upstream/projects.json) every week. For each it undoes real bug
 fixes in production code only, runs the full suite and the class-level selection, and
 fails unless both report the same failing cases. Then it runs local mode: a green
-`run --records`, followed by the same edit. With 0.6.0 on GitHub Actions, class level and
-local mode both caught all **32 undone fixes**. Sums over the fixes of each project:
+`run --records`, followed by the same edit. Last, a fresh clone on this runner selects with
+`run --ci`, using records that a separate job made with `run --ci --full` on another runner.
+With the code of 0.7.0 on GitHub Actions ([run](https://github.com/preacherxp/sieve/actions/runs/51081978355)),
+class level, local mode and CI records each caught all **32 undone fixes**. Sums over the
+fixes of each project:
 
-| Project | Adds | Cases: local / class level / full | Seconds: local / class level / full |
+| Project | Adds | Cases: CI records / local / class level / full | Seconds: CI records / local / class level / full |
 | --- | --- | ---: | ---: |
-| datafaker-net/datafaker | parallel classes, reflection, resource data | 7,877 / 69,900 / 74,280 | 59 / 78 / 86 |
-| HubSpot/jinjava | JUnit 4, reflection | 1,887 / 6,576 / 6,690 | 79 / 136 / 134 |
-| PebbleTemplates/pebble | multi-module Maven, Spring | 440 / 3,390 / 3,597 | 34 / 48 / 48 |
-| navikt/mock-oauth2-server | Kotlin on Gradle, HTTP servers | 393 / 1,441 / 1,494 | 66 / 121 / 125 |
-| SkillPanel/jfairy | Spock | 101 / 671 / 2,101 | 18 / 19 / 23 |
-| mybatis/spring | Spring wiring | 90 / 213 / 213 | 14 / 18 / 18 |
-| cbeust/jcommander | TestNG on Gradle | 540 / 1,074 / 1,113 | 7 / 8 / 8 |
-| apache/casbin-jcasbin | TestNG on Maven | 746 / 933 / 1,152 | 158 / 214 / 218 |
-| vavr-io/vavr | parallel classes, nested tests | 45,148 / 70,245 / 70,296 | 282 / 269 / 264 |
-| apache/commons-lang | large single module | 230,418 / 338,097 / 338,097 | 336 / 363 / 356 |
-| networknt/json-schema-validator | parameterized tests | 29,640 / 33,588 / 34,116 | 61 / 58 / 61 |
-| aeron-io/agrona | multi-module Gradle, parallel classes | 53,961 / 10,768 / 63,054 | 44 / 33 / 103 |
+| datafaker-net/datafaker | parallel classes, reflection, resource data | 7,877 / 7,877 / 69,900 / 74,280 | 77 / 88 / 120 / 128 |
+| HubSpot/jinjava | JUnit 4, reflection | 1,911 / 1,887 / 6,576 / 6,690 | 115 / 84 / 143 / 141 |
+| PebbleTemplates/pebble | multi-module Maven, Spring | 440 / 440 / 3,390 / 3,597 | 32 / 35 / 50 / 50 |
+| navikt/mock-oauth2-server | Kotlin on Gradle, HTTP servers | 394 / 393 / 1,441 / 1,494 | 74 / 68 / 120 / 125 |
+| SkillPanel/jfairy | Spock | 101 / 101 / 671 / 2,101 | 17 / 19 / 20 / 23 |
+| mybatis/spring | Spring wiring | 90 / 90 / 213 / 213 | 12 / 11 / 13 / 13 |
+| cbeust/jcommander | TestNG on Gradle | 540 / 540 / 1,074 / 1,113 | 6 / 5 / 7 / 6 |
+| apache/casbin-jcasbin | TestNG on Maven | 744 / 746 / 933 / 1,152 | 154 / 166 / 227 / 230 |
+| vavr-io/vavr | parallel classes, nested tests | 41,320 / 41,320 / 70,245 / 70,296 | 212 / 259 / 271 / 270 |
+| apache/commons-lang | large single module | 225,757 / 225,757 / 338,097 / 338,097 | 209 / 233 / 311 / 312 |
+| networknt/json-schema-validator | parameterized tests | 28,613 / 29,556 / 33,588 / 34,116 | 50 / 58 / 59 / 60 |
+| aeron-io/agrona | multi-module Gradle, parallel classes | 53,655 / 53,655 / 10,768 / 63,054 | 147 / 43 / 33 / 108 |
 
-The seconds come from one shared runner each, without repetition; the full and class-level
-runs also clean, local mode does not. A failing run stops at the first broken module.
+The seconds come from one shared runner per project, without repetition; the full and
+class-level runs also clean, local mode does not. CI records build in a fresh clone, and
+their seconds leave out the download of the records, at most 6.2 MB. A failing run stops at
+the first broken module.
 
-Where local mode saves little:
+CI records skipped tests for 31 of the 32 fixes and took less time than class level for 27.
+In total they ran 61% of the full suites' cases in 75% of the time; class level took 94%.
 
-- vavr and commons-lang: some of the fixes change code that most tests execute. Recording
-  also slows vavr's loops over tiny methods: a run of all its tests takes about 1.6 times as long.
-- json-schema-validator: its largest suites contain tests with unmet assumptions, which count
-  as failed and always run.
+Where records save little:
+
+- vavr and commons-lang: some of the fixes change code that most tests execute; one vavr fix
+  reruns everything. Recording also slows loops over tiny methods: that rerun took 119 s in
+  local mode, 92 s with CI records, which do not record, and 91 s without Sieve.
+- json-schema-validator: a few classes hold most of its cases, and the fixes reach them.
 - agrona: a JUnit 4 suite of 17,900 generated cases from a library runs every time, as no
-  probed method shows which class it tests.
+  probed method shows which class it tests. Its build also downloads the Zig compiler in every
+  fresh clone. That is the likely reason for one CI run of 95 s; the same fix took 22 s in the
+  run before.
 
 Class level saves little where the fixes sit in code most tests reach. mybatis/spring wires
 the changed class in a Spring XML file, and `java.policy` in commons-lang names test classes
