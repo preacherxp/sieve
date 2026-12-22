@@ -942,6 +942,25 @@ fn slot(path: &str) -> String {
     }
 }
 
+/// The content hash of a class path jar. Gradle writes its worker jar anew in every user home,
+/// with the same entries in another order and with other times, so its entries count.
+fn jar_hash(path: &str, bytes: &[u8]) -> String {
+    let generated = Path::new(path)
+        .file_name()
+        .is_some_and(|name| name == "gradle-worker.jar");
+    match jar_entries(bytes).filter(|_| generated) {
+        Some(mut entries) => {
+            entries.sort();
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|(name, crc)| format!("{crc:08x} {name}"))
+                .collect();
+            bytecode::hash(lines.join("\n").as_bytes())
+        }
+        None => bytecode::hash(bytes),
+    }
+}
+
 /// Content hashes of jars, cached by size and modification time in `.sieve/jars.json`.
 struct Jars {
     path: PathBuf,
@@ -972,7 +991,7 @@ impl Jars {
                 return Some(hash.clone());
             }
         }
-        let hash = bytecode::hash(&fs::read(jar).ok()?);
+        let hash = jar_hash(jar, &fs::read(jar).ok()?);
         self.cache
             .insert(jar.to_owned(), (meta.len(), modified, hash.clone()));
         self.dirty = true;
@@ -4133,6 +4152,31 @@ mod tests {
         fs::remove_file(&jar).unwrap();
         assert_eq!(recorded_hash(root, "jar:a/target/a.jar"), "-");
         assert_eq!(jar_entries(b"no zip file, but long enough"), None);
+    }
+
+    #[test]
+    fn gradles_worker_jar_counts_by_its_entries() {
+        let [one, other] = [
+            zip(&[("a/A.class", 1), ("b/B.class", 2)]),
+            zip(&[("b/B.class", 2), ("a/A.class", 1)]),
+        ];
+        let worker =
+            |bytes: &[u8]| jar_hash("/home/caches/8.13/workerMain/gradle-worker.jar", bytes);
+        assert_eq!(worker(&one), worker(&other));
+        assert_ne!(
+            worker(&one),
+            worker(&zip(&[("a/A.class", 1), ("b/B.class", 3)]))
+        );
+        assert_ne!(worker(&one), worker(&zip(&[("a/A.class", 1)])));
+        assert_ne!(
+            worker(b"not a zip file, one"),
+            worker(b"not a zip file, two")
+        );
+        // The order of a library's entries can matter, so its bytes count.
+        assert_ne!(
+            jar_hash("/r/lib-1.0.jar", &one),
+            jar_hash("/r/lib-1.0.jar", &other)
+        );
     }
 
     #[test]

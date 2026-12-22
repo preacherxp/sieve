@@ -81,6 +81,8 @@ def pull(tag, diff):
     at = os.path.join(work, "pull")
     shutil.rmtree(at, ignore_errors=True)
     subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "-q", root, at], check=True)
+    # Builds can pass the remote's URL to the tests; runners of one repository share it.
+    subprocess.run(["git", "remote", "set-url", "origin", url], cwd=at, check=True)
     start = time.monotonic()
     with tarfile.open(archive) as tar:
         tar.extractall(at, filter="data")
