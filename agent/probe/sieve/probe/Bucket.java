@@ -17,6 +17,13 @@ public final class Bucket {
     private final Set<String> files = ConcurrentHashMap.newKeySet();
     private final Set<String> invocations = ConcurrentHashMap.newKeySet();
 
+    private static final boolean[] NONE = new boolean[0];
+
+    /** The methods that need no further call, or none when every call checks its thread. */
+    boolean[] seen() {
+        return owner == null ? methods : NONE;
+    }
+
     private void checkThread() {
         if (owner != null && owner != Thread.currentThread()) {
             crossedThreads = true;
@@ -36,13 +43,20 @@ public final class Bucket {
         mark(id);
     }
 
-    private synchronized void mark(int id) {
-        boolean[] seen = methods;
-        if (id >= seen.length) {
-            seen = Arrays.copyOf(seen, Math.max(id + 1, seen.length * 2));
+    private void mark(int id) {
+        boolean grown;
+        synchronized (this) {
+            boolean[] seen = methods;
+            grown = id >= seen.length;
+            if (grown) {
+                seen = Arrays.copyOf(seen, Math.max(id + 1, seen.length * 2));
+            }
+            seen[id] = true;
+            methods = seen;
         }
-        seen[id] = true;
-        methods = seen;
+        if (grown) {
+            Probe.grown(this);
+        }
     }
 
     void file(String path) {

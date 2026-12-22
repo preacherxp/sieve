@@ -542,16 +542,16 @@
         <p class="fine">One machine per measurement, and the benchmark service was written by the same author as the tool. <a href="https://github.com/preacherxp/sieve/blob/master/docs/performance.md">Full data, machines and caveats</a>.</p>
 
         <div class="new" id="new">
-          <h2>New in 0.6.0</h2>
+          <h2>New in 0.7.0</h2>
           <ul>
-            <li class="card"><strong>Local mode for many modules.</strong><p>An edit in a library reruns the tests that ran it, in every module. Modules it cannot reach start no test JVM.</p></li>
-            <li class="card"><strong>JUnit 4 and TestNG.</strong><p>Both keep records without the JUnit Platform, on Maven and Gradle.</p></li>
-            <li class="card"><strong>Parallel tests told apart.</strong><p>On 350 parallel test classes, an edit reruns the 3 that use it in 2.9 s. 0.5.0 ran all 350 in 16 s.</p></li>
-            <li class="card"><strong>Cheaper recording.</strong><p>The first run of that project takes 3.8 s instead of 11.6 s. The plain suite takes 3.2 s.</p></li>
-            <li class="card"><strong>Gradle <code>jvmArgs</code> are safe.</strong><p>A build script that assigns them no longer switches local mode off without a word.</p></li>
-            <li class="card"><strong>Walk your own history.</strong><p><code>replay --walk</code> measures local mode on builds with several modules too.</p></li>
+            <li class="card"><strong>Records from another runner.</strong><p>Experimental: <code>--ci --full</code> keeps records on the default branch, and <code>--ci</code> selects with them on a different machine.</p></li>
+            <li class="card"><strong>32 of 32 undone fixes caught.</strong><p>In 12 open-source projects, with records from another runner. It ran 61% of the test cases, in 75% of the time in one run and 86% in the next.</p></li>
+            <li class="card"><strong>Selecting without recording.</strong><p><code>--ci</code> adds no probes, so the tests it runs keep their usual speed.</p></li>
+            <li class="card"><strong>Faster recording.</strong><p>The worst generated case, parallel tests over tiny methods, takes 3.5 s instead of 23.1 s. The plain suite takes 2.0 s.</p></li>
+            <li class="card"><strong>Fewer test JVMs.</strong><p>With <code>--ci</code> too, a module that no change reaches starts no test JVM.</p></li>
+            <li class="card"><strong>Unmet assumptions.</strong><p>One no longer makes its JUnit class run every time, if another test of the class passes.</p></li>
           </ul>
-          <p class="fine">The <a href="https://github.com/preacherxp/sieve#new-in-060">README</a> also lists where overlapping tests still rerun together.</p>
+          <p class="fine">The <a href="https://github.com/preacherxp/sieve#new-in-070">README</a> also lists what is still slow and why <code>--ci</code> stays experimental.</p>
         </div>
       </section>
 
@@ -581,7 +581,7 @@
             <li class="card"><p><strong>Unsafe diffs run the full suite.</strong> <code>pom.xml</code>, Gradle build scripts, <code>package.json</code> and lockfiles, <code>impact.json</code>, or a base Git cannot resolve: nothing is skipped. A wrong skip is worse than a slow job.</p></li>
             <li class="card"><p><strong>Docs are the free case.</strong> <code>README.md</code>, <code>docs/</code>, and any <code>ignore</code> globs in <code>impact.json</code> do not compile or test. No build starts at all.</p></li>
             <li class="card"><p><strong>Setup expects a regular layout.</strong> One package, or modules at any depth whose directories match their place in the build. Other directories, composite builds, Android, and Kotlin Multiplatform are reported, not invented.</p></li>
-            <li class="card"><p><strong>Records need Java 17.</strong> Local mode (<code>--records</code>) records what each test class ran and read, on Maven or Gradle with JUnit or TestNG. On an older test JVM every test runs. A dependency bump then reruns only the tests that ran the bumped jar. <code>--ci</code> shares records through the CI cache.</p></li>
+            <li class="card"><p><strong>Records need Java 17.</strong> Local mode (<code>--records</code>) records what each test class ran and read, on Maven or Gradle with JUnit or TestNG. On an older test JVM every test runs. A dependency bump then reruns only the tests that ran the bumped jar. <code>--ci</code>, which shares records through the CI cache, is experimental.</p></li>
             <li class="card"><p><strong>Keep the full suite somewhere.</strong> Selection assumes tests are independent and that the inputs it sees are all there is. Run everything on the default branch, so a missed failure fails at merge, never silently.</p></li>
           </ul>
         </div>

@@ -5,8 +5,8 @@ mod support;
 use std::{fs, path::PathBuf, process::Command};
 use support::*;
 
-#[test]
-fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
+/// Runs a main class of `agent/tests` against the embedded agent, in a project of its own.
+fn agent_main(name: &str) -> Vec<u8> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     write(
@@ -48,7 +48,7 @@ fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
         .arg(&classes)
         .arg("-classpath")
         .arg(&classpath)
-        .arg(PathBuf::from(ROOT).join("agent/tests/sieve/agent/ParallelEvidence.java"))
+        .arg(PathBuf::from(ROOT).join(format!("agent/tests/sieve/agent/{name}.java")))
         .output()
         .unwrap();
     assert!(
@@ -59,7 +59,7 @@ fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
     let output = Command::new("java")
         .arg("-classpath")
         .arg(classpath)
-        .arg("sieve.agent.ParallelEvidence")
+        .arg(format!("sieve.agent.{name}"))
         .arg(&root)
         .arg(BIN)
         .output()
@@ -69,7 +69,17 @@ fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let plans: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    output.stdout
+}
+
+#[test]
+fn methods_count_for_the_bucket_that_was_current() {
+    agent_main("ProbeModel");
+}
+
+#[test]
+fn overlapping_classes_and_cached_contexts_retain_async_evidence() {
+    let plans: serde_json::Value = serde_json::from_slice(&agent_main("ParallelEvidence")).unwrap();
     let raw = &plans[0];
     assert_eq!(raw["parallel"], true);
     assert_eq!(raw["parallel_safe"], true);

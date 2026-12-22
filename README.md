@@ -31,7 +31,7 @@ From source:
 cargo install --git https://github.com/preacherxp/sieve --locked
 ```
 
-The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.6.0` to pin a release. See [what is new in 0.6.0](#new-in-060).
+The installer fetches the latest release, verifies its checksum and puts `sieve` in `~/.local/bin`; set `SIEVE_INSTALL_DIR` to change the folder, or `SIEVE_VERSION=v0.7.0` to pin a release. See [what is new in 0.7.0](#new-in-070).
 
 To update, run the same command again. To uninstall, delete `~/.local/bin/sieve` (or run `cargo uninstall sieve`) and `impact.json`. If `init` added `skipTests` properties to your POMs (v0.3.0 always did on Maven; later versions only for builds that load their own `maven.ext.class.path`), remove those too.
 
@@ -116,20 +116,19 @@ Class-level selection picks test classes inside the build that runs them, betwee
 
 Full data, machines, and caveats: [docs/performance.md](docs/performance.md).
 
-## New in 0.6.0
+## New in 0.7.0
 
-Local mode (`sieve run --records`) now covers the projects it used to leave out:
+This release makes test records cheaper to keep and tests whether they hold on another machine:
 
-- **Several modules.** Records belong to a module and a test class. An edit in a library reruns the tests that ran it, in every module, and modules that no change reaches start no test JVM. Of 682 open-source projects screened for Sieve, 527 have more than one module.
-- **JUnit 4 and TestNG.** Both have records without the JUnit Platform, on Maven and Gradle. TestNG needs 6.9.10 or newer.
-- **Parallel test classes.** Classes that overlap used to share all their evidence, so any edit reran them all. Work now counts for the class whose test the thread runs; only work on other threads is shared. On a generated project with 350 parallel test classes, an edit reruns the 3 that use it in 2.9 s. 0.5.0 ran all 350 in 16.0 s, and the plain suite takes 3.2 s.
-- **Cheaper recording.** The first run of that project takes 3.8 s instead of 11.6 s, and `.sieve/` holds 5 MB instead of 252 MB.
-- **Gradle scripts that assign `jvmArgs`** no longer switch local mode off without a word.
-- **`replay --walk` on several modules**, to measure local mode on your own history.
+- **Records from another CI runner (experimental).** `sieve run --ci --full` keeps records on the default branch, and `sieve run --ci` selects with them elsewhere. Gradle records no longer go stale because each machine builds its own `gradle-worker.jar`.
+- **Selecting without recording.** `sieve run --ci` adds no method or file probes, so the tests it runs keep their usual speed.
+- **Fewer test JVMs with `--ci`.** In a build of several modules, a module that no change reaches starts no test JVM. Local mode already did this.
+- **Faster recording.** Recording small methods costs less, most of all when test classes overlap on Java 19 or newer: the worst generated case takes 3.5 s instead of 23.1 s, and the plain suite 2.0 s. [All four cases](docs/performance.md#recording-cost-in-small-methods-2026-12-22).
+- **Unmet assumptions.** On the JUnit Platform, a test whose assumption does not hold no longer makes its class run every time, as long as another test of the class passes.
 
-The weekly check undoes 32 real bug fixes in 12 open-source projects. Local mode now runs on all of them and [caught all 32](docs/test-coverage.md#upstream-projects-2026-12-22). datafaker's parallel suite reran 7,877 of 74,280 test cases instead of 74,274, and jinjava's JUnit 4 suite 1,887 of 6,690 instead of all.
+The weekly check undoes 32 real bug fixes in 12 open-source projects. Class level, local mode and `--ci` with records from another runner [each caught all 32](docs/test-coverage.md#upstream-projects-2026-12-22). `--ci` skipped tests for 31 of them. In total it ran 61% of the test cases and took 75% of the full suites' time in one run of the check and 86% in the next, not counting the download of the records. Most of that spread is one project whose build downloads a compiler into every fresh clone.
 
-What stays: recording slows tests that spend their time in tiny project methods; vavr's suite takes about 1.6 times as long when all of it runs. Suites that do most of their work in thread pools or servers, or share a Spring context while they overlap, still rerun together. See [the reference](docs/reference.md#tests-that-run-in-parallel). [0.5.0 notes](https://github.com/preacherxp/sieve/blob/v0.5.0/README.md#new-in-050).
+What stays: `--ci` is not supported for consumer CI yet, as planted bugs have not been tried on it. Recording still slows tests that spend their time in tiny methods, and Java 17 and 18 keep the slower thread lookup. An assumption about something records cannot see, such as Docker being available, does not rerun a skipped class when it starts to hold; `--full` does. [0.6.0 notes](https://github.com/preacherxp/sieve/blob/v0.6.0/README.md#new-in-060).
 
 ## CI
 

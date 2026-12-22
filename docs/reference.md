@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/preacherxp/sieve/master/install.sh 
 ```
 
 It installs to `~/.local/bin` (override with `SIEVE_INSTALL_DIR`) and verifies the
-release checksum. Set `SIEVE_VERSION=v0.6.0` to pin a release; `sieve --version` prints
+release checksum. Set `SIEVE_VERSION=v0.7.0` to pin a release; `sieve --version` prints
 the installed one. Releases are built by `.github/workflows/release.yml` when a `v*` tag
 matching the version in `Cargo.toml` is pushed.
 
@@ -692,8 +692,12 @@ no change since that base, which is assumed green. New or changed invocations ru
 Tests that failed run until they pass. Explicitly requested tests (`-Dtest`,
 `-Dit.test`, Gradle's `--tests`) always run. A failed probe, uninstrumented project or changed class files retains conservative fallback. A class that failed in the build reports, or
 ran without the agent reporting it in a failed build, counts as failed, and a build whose
-test failures were ignored does not count as passing. A class with an aborted test, one
-whose assumption did not hold, counts as failed too. `--output` gives a reason for
+test failures were ignored does not count as passing. On the JUnit Platform, a test whose
+assumption did not hold is part of its class's record when another test of the class passed;
+a class without a passing test runs again every time. An assumption about something records
+do not follow, such as whether Docker runs, is not checked again until the class runs. JUnit 4
+and TestNG without the platform count unmet assumptions and skipped tests as failures.
+`--output` gives a reason for
 every test class, and lists dropped ones under `skipped`; build reports omit them.
 
 ### Multi-module builds
@@ -912,8 +916,18 @@ local Maven repository, home, JDK, and temporary directories become placeholders
 test class path still names every dependency jar, and the host's identity (`user.name`,
 `os.version`, library paths, proxy hosts) is left out. Records from `--ci` and plain local
 runs never match each other. `--ci --full` runs every test and refreshes this experimental
-record set. These mechanics do not remove local mode's assumptions about independent
-tests, observed execution paths, or undeclared external inputs.
+record set. `--ci` alone only selects: it adds no method or file probes, so the tests run at
+their usual speed, and it leaves the records as restored, except that a failed test runs
+again next time. Without records it runs every test and keeps none. These mechanics do not
+remove local mode's assumptions about independent tests, observed execution paths, or
+undeclared external inputs.
+
+In a build of several modules, a passing `--ci --full` run also leaves `.sieve/shared.json`:
+content hashes of the sources, and the tests of each module. With it, `--ci` starts no test
+JVM for modules that no change since then reaches by the module graph, as module-level
+selection does. A changed build input, invocation or recorded file, a record of a failed test,
+or an outdated `impact.json` starts them. Keep these entries of `.sieve/` in the cache:
+`records`, `snapshots`, `settings`, `contexts`, `classpaths`, `timings.json`, `shared.json`.
 
 ## GitHub CI
 
@@ -947,7 +961,9 @@ and no secrets for pull requests.
 
 The weekly/manual `upstream-projects.yml` workflow undoes 32 real bug fixes in 12 pinned
 open-source projects and requires the selected run to fail the same test cases as the
-full run ([results](test-coverage.md#upstream-projects-2026-12-22)). Its jobs run
+full run ([results](test-coverage.md#upstream-projects-2026-12-22)). For each project, one
+runner also records every test with `run --ci --full`, and another restores those records
+into a fresh clone per fix for `run --ci`; a failure that this misses fails the job. Its jobs run
 third-party builds with a read-only token, no secrets and no caches.
 
 The weekly/manual `fixtures.yml` workflow also validates installation and runs every

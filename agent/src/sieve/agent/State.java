@@ -48,6 +48,9 @@ final class State {
         final Set<Bucket> contexts = Collections.newSetFromMap(new IdentityHashMap<>());
         Cohort cohort;
         boolean failed;
+        /** A test's assumption did not hold, which counts as a failure unless others passed. */
+        boolean aborted;
+        boolean succeeded;
         boolean spring;
 
         Run(String name) {
@@ -115,7 +118,7 @@ final class State {
             }
             Probe.unowned = cohort.unowned;
             if (STARTING.isEmpty()) {
-                Probe.current = Probe.PER_THREAD;
+                Probe.switchTo(Probe.PER_THREAD);
             }
         }
         return cohort;
@@ -126,8 +129,8 @@ final class State {
         if (OPEN.isEmpty() && ACTIVE.isEmpty() && cohort != null) {
             cohort.mixed |= cohort.singletons != Probe.singletons;
             cohort = null;
-            if (Probe.current == Probe.PER_THREAD) {
-                Probe.current = own(name);
+            if (Probe.current() == Probe.PER_THREAD) {
+                Probe.switchTo(own(name));
             }
         }
     }
@@ -152,7 +155,7 @@ final class State {
         // A thread that waits for one class may run another's tests, or a test launches tests.
         cohort.mixed |= previous != null && previous != own;
         if (first && !cohort.shared() && STARTING.isEmpty()) {
-            Probe.current = own;
+            Probe.switchTo(own);
         }
         Probe.own(own);
     }
@@ -263,8 +266,8 @@ final class State {
         packaged = List.copyOf(inside);
         // Reading the jars here goes through the probed zip methods; park them in a bucket
         // nobody reads.
-        Bucket previous = Probe.current;
-        Probe.current = new Bucket();
+        Bucket previous = Probe.current();
+        Probe.switchTo(new Bucket());
         try {
             for (String jar : classpath) {
                 if (!hasClasses(jar)) {
@@ -272,7 +275,7 @@ final class State {
                 }
             }
         } finally {
-            Probe.current = previous;
+            Probe.switchTo(previous);
         }
         return classpath;
     }
@@ -287,6 +290,11 @@ final class State {
 
     static boolean enabled() {
         return workspace != null && !mode.equals("off");
+    }
+
+    /** Whether this run keeps records; without them it only selects, and nothing is probed. */
+    static boolean evidence() {
+        return !"false".equals(options.getProperty("evidence"));
     }
 
     static boolean testMethods() {
@@ -424,7 +432,7 @@ final class State {
         if (run == null || !ACTIVE.containsKey(name)) {
             return;
         }
-        if (run.ambiguous || run.cohort.shared() || run.spring || Probe.current != run.own
+        if (run.ambiguous || run.cohort.shared() || run.spring || Probe.current() != run.own
                 || run.cases.containsKey(method)) {
             run.ambiguous = true;
             return;
@@ -432,13 +440,13 @@ final class State {
         Bucket bucket = new Bucket(Thread.currentThread());
         run.cases.put(method, bucket);
         run.cohort.buckets.add(bucket);
-        Probe.current = bucket;
+        Probe.switchTo(bucket);
     }
 
     static synchronized void methodFinished(String name, String method) {
         Run run = RUNS.get(name);
-        if (run != null && Probe.current == run.cases.get(method)) {
-            Probe.current = run.own;
+        if (run != null && Probe.current() == run.cases.get(method)) {
+            Probe.switchTo(run.own);
         } else if (run != null) {
             run.ambiguous = true;
         }
@@ -462,7 +470,7 @@ final class State {
         run.cohort.buckets.addAll(run.contexts);
         ACTIVE.put(name, 1);
         if (!cohort.shared()) {
-            Probe.current = STARTING.isEmpty() ? run.own : STARTING.peek();
+            Probe.switchTo(STARTING.isEmpty() ? run.own : STARTING.peek());
         }
     }
 
@@ -483,9 +491,19 @@ final class State {
             STARTING.clear();
             // Work that outlives a class, such as messages its tests sent and did not await,
             // stays with it: tests are assumed not to depend on what earlier ones left behind.
-            Probe.current = cohort.shared() ? Probe.PER_THREAD : RUNS.get(name).own;
+            Probe.switchTo(cohort.shared() ? Probe.PER_THREAD : RUNS.get(name).own);
             leave(name);
         }
+    }
+
+    static synchronized void succeeded(String name) {
+        RUNS.computeIfAbsent(name, Run::new).succeeded = true;
+    }
+
+    static synchronized void aborted(String name) {
+        Run run = RUNS.computeIfAbsent(name, Run::new);
+        run.aborted = true;
+        run.ambiguous = true;
     }
 
     static synchronized void failed(String name) {
@@ -540,7 +558,7 @@ final class State {
         Bucket bucket = startupBucket();
         BOOT.add(bucket);
         STARTING.push(bucket);
-        Probe.current = bucket;
+        Probe.switchTo(bucket);
     }
 
     /**
@@ -552,7 +570,7 @@ final class State {
         if (bucket != null && !CLAIMABLE.contains(bucket)) {
             adopt(bucket);
         }
-        Probe.current = resumed();
+        Probe.switchTo(resumed());
     }
 
     private static void adopt(Bucket bucket) {
@@ -585,14 +603,14 @@ final class State {
         } catch (ReflectiveOperationException | RuntimeException error) {
             error("context bean factory: " + error);
         }
-        Probe.current = bucket;
+        Probe.switchTo(bucket);
     }
 
     static synchronized void contextStarted(Object context) {
         Bucket bucket = CONTEXTS.get(context);
         if (bucket != null && !BOOT.contains(bucket) && STARTING.peek() == bucket) {
             STARTING.pop();
-            Probe.current = resumed();
+            Probe.switchTo(resumed());
         }
     }
 
@@ -639,7 +657,7 @@ final class State {
         if (Probe.failed) {
             errors.add(("a probe failed while observing test execution " + Probe.problem).trim());
         }
-        if (INSTRUMENTED.get() == 0 && !RUNS.isEmpty()) {
+        if (evidence() && INSTRUMENTED.get() == 0 && !RUNS.isEmpty()) {
             // Tests ran, yet no project class was probed: the output directories did not match.
             errors.add("no project class was instrumented");
         }
@@ -648,6 +666,7 @@ final class State {
         out.append(",\"session\":");
         string(out, session);
         out.append(",\"started\":").append(STARTED);
+        out.append(",\"evidence\":").append(evidence());
         out.append(",\"parallel\":").append(parallel);
         out.append(",\"parallel_safe\":true");
         out.append(",\"selection_note\":");
@@ -719,7 +738,7 @@ final class State {
             if (split) {
                 out.append('}');
             }
-            out.append(",\"passed\":").append(!run.failed);
+            out.append(",\"passed\":").append(!run.failed && (!run.aborted || run.succeeded));
             out.append(",\"spring\":").append(run.spring);
             out.append(",\"methods\":");
             strings(out, new ArrayList<>(methods));

@@ -458,6 +458,25 @@ JDK 22.0.2; the rounds differ by at most 0.2 s.
 thread ([ADR 0008](adr/0008-attribute-evidence-to-modules-and-threads.md)). These tests do
 all their work on the test's own thread, which is the best case.
 
+## Recording cost in small methods (2026-12-22)
+
+A generated single-module Maven project whose 6 test classes spend their time in iterators
+over methods of one line, the worst case for method probes. Wall time of the whole command in
+seconds, median of three rounds (two for the last two rows), alternating order, on macOS ARM64
+with Maven 3.9.16 and JDK 22.0.2. Recording is `sieve run --ci --full`.
+
+| Test classes, JVM option | `mvn clean test` | Recording before | Recording in 0.7.0 |
+| --- | ---: | ---: | ---: |
+| one at a time, `-XX:TieredStopAtLevel=1` | 4.0 | 9.7 | 9.0 |
+| in parallel, `-XX:TieredStopAtLevel=1` | 2.0 | 23.1 | 3.5 |
+| one at a time | 1.7 | 4.8 | 3.7 |
+| in parallel | 1.8 | 3.1 | 2.5 |
+
+Parallel tests looked up each thread by its identity hash code, which took about 250 ns per
+method call; Java 19+ now uses the thread's id. Java 17 and 18 keep the hash code. A selecting
+`--ci` run has no probes: when every class had to run again on an earlier version of this
+project, it took 5.3 s against 4.7 s for Maven alone and 10.4 s with recording.
+
 ## JavaScript and TypeScript: Jest and Vitest replays (2026-10-08)
 
 `sieve replay --run` over the last 30 first-parent commits of two single-package projects

@@ -77,13 +77,39 @@ final class Transformer implements ClassFileTransformer {
         }
         byte[] hooked;
         try {
+            if (name.equals("sieve/probe/ThreadKey")) {
+                return Runtime.version().feature() < 19 ? null : threadIds(bytes);
+            }
             hooked = jdk.contains(name) ? bytes : frameworkHooks(name, bytes);
         } catch (Throwable error) {
             State.error(name + ": " + error);
             return null;
         }
-        byte[] probed = probes(name, domain, hooked);
+        byte[] probed = State.evidence() ? probes(name, domain, hooked) : null;
         return probed != null || hooked == bytes ? probed : hooked;
+    }
+
+    /** Calls {@code Thread.threadId()}, which the Java 17 this compiles for lacks. */
+    static byte[] threadIds(byte[] bytes) {
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String type, String signature, String[] exceptions) {
+                return new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, method, type, signature, exceptions)) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String called, String descriptor, boolean isInterface) {
+                        if (called.equals("identityHashCode")) {
+                            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "threadId", "()J", false);
+                            super.visitInsn(Opcodes.L2I);
+                        } else {
+                            super.visitMethodInsn(opcode, owner, called, descriptor, isInterface);
+                        }
+                    }
+                };
+            }
+        }, 0);
+        return writer.toByteArray();
     }
 
     private static final String NOTIFIER = "org/junit/runner/notification/RunNotifier";

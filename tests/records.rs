@@ -125,6 +125,32 @@ impl Project {
         (output.status.code().unwrap(), value, self.starts() - before)
     }
 
+    fn refresh(&self) {
+        let wrapper = self.temp.path().join("tool-counting");
+        let root = self.root();
+        let mut refresh = self.command(&["refresh", "--workspace", root.to_str().unwrap()]);
+        refresh.args(["--executable", wrapper.to_str().unwrap()]);
+        if std::env::var_os("IMPACT_OFFLINE").is_some() {
+            refresh.args(["--", if self.gradle { "--offline" } else { "-o" }]);
+        }
+        let output = refresh.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Takes over what a CI cache keeps of another checkout's run.
+    fn restore(&self, main: &Project) {
+        for name in CACHED {
+            let from = main.root().join(".sieve").join(name);
+            let to = self.root().join(".sieve").join(name);
+            if from.is_dir() {
+                copy(&from, &to);
+            } else if from.is_file() {
+                fs::create_dir_all(to.parent().unwrap()).unwrap();
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
     fn edit(&self, path: &str, from: &str, to: &str) {
         let path = self.root().join(path);
         let text = fs::read_to_string(&path).unwrap();
@@ -317,6 +343,10 @@ fn maven_modules_keep_their_own_records() {
 #[test]
 #[ignore = "requires Gradle and Java 17+"]
 fn gradle_modules_keep_their_own_records() {
+    module_records(gradle_modules());
+}
+
+fn gradle_modules() -> Project {
     let p = Project::gradle("projects/gradle");
     p.edit(
         "build.gradle",
@@ -331,7 +361,156 @@ fn gradle_modules_keep_their_own_records() {
         text + "\nkotlin.jvm.target.validation.mode=warning\n",
     )
     .unwrap();
-    module_records(p);
+    p
+}
+
+#[test]
+#[ignore = "requires Maven and Java 17+"]
+fn maven_ci_records_start_no_test_jvm_for_unreached_modules() {
+    shared_modules(|| Project::of("projects/maven"));
+}
+
+#[test]
+#[ignore = "requires Gradle and Java 17+"]
+fn gradle_ci_records_start_no_test_jvm_for_unreached_modules() {
+    shared_modules(gradle_modules);
+}
+
+/// A checkout with restored records and no build output, as on a CI runner.
+fn shared_modules(project: impl Fn() -> Project) {
+    let main = project();
+    main.refresh();
+    let (code, full, _) = main.run_with(&["--ci", "--full"], &[]);
+    assert_eq!(code, 0, "{full:#}");
+    let checkout = |edit: &dyn Fn(&Project)| {
+        let pull = project();
+        pull.refresh();
+        pull.restore(&main);
+        edit(&pull);
+        let (code, selection, _) = pull.run_with(&["--ci"], &[]);
+        let ran: BTreeSet<String> = selection["tests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().split(':').next().unwrap().to_owned())
+            .collect();
+        let quiet = selection["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no test JVM for");
+        (pull, code, ran, quiet, selection)
+    };
+    let receipt = "checkout/src/main/java/example/LegacyReceipt.java";
+    // `checkout` depends on `pricing`; `runtime` stands alone. Every test is accounted for.
+    let (pull, code, ran, quiet, selection) =
+        checkout(&|p| p.edit(receipt, "\"receipt\"", "\"rec\" + \"eipt\".toString()"));
+    assert_eq!(code, 0, "{selection:#}");
+    assert!(quiet, "{selection:#}");
+    assert_eq!(ran, set(&["checkout"]), "{selection:#}");
+    let listed = |s: &Value, key: &str| s[key].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        listed(&selection, "tests") + listed(&selection, "skipped"),
+        listed(&full, "tests"),
+        "{selection:#}"
+    );
+    // A failure ends the shortcut: what the shared run saw no longer holds here.
+    pull.edit(receipt, "\"eipt\"", "\"broken\"");
+    let (code, red, _) = pull.run_with(&["--ci"], &[]);
+    assert_eq!(code, 1, "{red:#}");
+    assert!(!pull.root().join(".sieve/shared.json").exists());
+
+    // An edit in a library starts the modules depending on it, and a failure there is found.
+    let (_, code, ran, quiet, selection) = checkout(&|p| {
+        p.edit(
+            "pricing/src/main/java/example/TaxRules.java",
+            "return 20;",
+            "return 21;",
+        )
+    });
+    assert_eq!(code, 1, "{selection:#}");
+    assert!(quiet, "{selection:#}");
+    // Gradle stops at the first module that fails.
+    assert!(
+        ran.is_subset(&set(&["pricing", "checkout"])),
+        "{selection:#}"
+    );
+
+    // A build edit, and a record of a failed test, start the test JVMs again.
+    let build = if main.gradle {
+        "build.gradle"
+    } else {
+        "pom.xml"
+    };
+    let (_, _, _, quiet, selection) = checkout(&|p| {
+        let path = p.root().join(build);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            text + if p.gradle {
+                "\n// edit\n"
+            } else {
+                "\n<!-- edit -->\n"
+            },
+        )
+        .unwrap();
+    });
+    assert!(!quiet, "{selection:#}");
+    let (_, code, ran, quiet, selection) = checkout(&|p| {
+        let records = fs::read_dir(p.root().join(".sieve/records")).unwrap();
+        for path in records.map(|e| e.unwrap().path()) {
+            if path.to_str().unwrap().contains("AsyncIT") {
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, text.replace("\"passed\": true", "\"passed\": false")).unwrap();
+            }
+        }
+    });
+    assert_eq!(code, 0, "{selection:#}");
+    assert!(quiet, "{selection:#}");
+    assert_eq!(ran, set(&["runtime"]), "{selection:#}");
+}
+
+#[test]
+#[ignore = "requires a Java 21+ JDK and Maven with the fixture's dependencies"]
+fn unmet_assumptions_do_not_rerun_a_class_that_passed() {
+    let p = Project::new();
+    let class = |name: &str, passing: &str| {
+        write(
+            &p.root(),
+            &format!("src/test/java/example/{name}.java"),
+            format!(
+                "package example;\nimport org.junit.jupiter.api.*;\nclass {name} {{\n\
+                 @Test void assumed() {{ Assumptions.assumeTrue(new Calculator().add(1, 1) == 3); }}\n\
+                 {passing} }}\n"
+            ),
+        );
+    };
+    class("MixedTest", "@Test void passes() { new Calculator(); }");
+    class("AssumedTest", "");
+    let (code, first, _) = p.run(&[]);
+    assert_eq!(code, 0, "{first:#}");
+    let formatter = "src/main/java/example/Formatter.java";
+    let text = fs::read_to_string(p.root().join(formatter)).unwrap();
+    let at = text.rfind("return ").unwrap();
+    fs::write(
+        p.root().join(formatter),
+        format!("{}int unused = 1; {}", &text[..at], &text[at..]),
+    )
+    .unwrap();
+    // A class whose every test was aborted has shown nothing yet.
+    let unrelated = p.expect("unrelated edit", &["FormatterTest", "AssumedTest"]);
+    assert_eq!(
+        unrelated["reasons"]["example.MixedTest"],
+        "Unchanged test record"
+    );
+    p.edit(
+        "src/main/java/example/Calculator.java",
+        "return a + b;",
+        "int sum = a + b;\n        return sum;",
+    );
+    p.expect(
+        "edit to what the assumption ran",
+        &["AdditionTest", "AssumedTest", "MixedTest"],
+    );
 }
 
 /// `checkout` depends on `pricing`; `runtime` stands alone.
@@ -366,14 +545,7 @@ fn module_records(p: Project) {
         }"#,
     );
     // Unreached modules are known only from an up-to-date module graph.
-    let wrapper = p.temp.path().join("tool-counting");
-    let mut refresh = p.command(&["refresh", "--workspace", root.to_str().unwrap()]);
-    refresh.args(["--executable", wrapper.to_str().unwrap()]);
-    if std::env::var_os("IMPACT_OFFLINE").is_some() {
-        refresh.args(["--", if p.gradle { "--offline" } else { "-o" }]);
-    }
-    let output = refresh.output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    p.refresh();
     commit(&root, "more tests");
     let reason = |selection: &Value| selection["reason"].as_str().unwrap().to_owned();
     let run = |label: &str| {
@@ -2709,6 +2881,7 @@ const CACHED: &[&str] = &[
     "contexts",
     "classpaths",
     "timings.json",
+    "shared.json",
 ];
 
 #[test]
@@ -2724,16 +2897,7 @@ fn ci_records_hold_in_another_checkout_with_other_tool_locations() {
     // wrapper, with another PATH, and restores only the cached records.
     let pull = Project::new();
     assert_ne!(pull.root(), main.root());
-    for name in CACHED {
-        let from = main.root().join(".sieve").join(name);
-        let to = pull.root().join(".sieve").join(name);
-        if from.is_dir() {
-            copy(&from, &to);
-        } else {
-            fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::copy(&from, &to).unwrap();
-        }
-    }
+    pull.restore(&main);
     pull.edit(
         "src/main/java/example/Calculator.java",
         "return a + b;",
@@ -2761,6 +2925,36 @@ fn ci_records_hold_in_another_checkout_with_other_tool_locations() {
         summary["saved_seconds"].as_f64().unwrap() > 0.0,
         "{summary:#}"
     );
+
+    // It selects without recording: only a full run refreshes the shared records.
+    let stored = |project: &Project, test: &str| -> Value {
+        let path = format!(".sieve/records/example.{test}.json");
+        serde_json::from_slice(&fs::read(project.root().join(path)).unwrap()).unwrap()
+    };
+    for test in ["AdditionTest", "FormatterTest"] {
+        assert_eq!(stored(&pull, test), stored(&main, test), "{test}");
+    }
+    let reason = selected["reason"].as_str().unwrap();
+    assert!(reason.contains("records left as restored"), "{reason}");
+    // A failure is remembered, so that undoing the edit does not hide it.
+    pull.edit(
+        "src/main/java/example/Calculator.java",
+        "return sum;",
+        "return sum + 1;",
+    );
+    let (code, red, _) = pull.run_in(&[("PATH", &path)], &["--ci"], &[]);
+    assert_eq!(code, 1, "{red:#}");
+    assert_eq!(names(&red["tests"]), set(&["AdditionTest"]), "{red:#}");
+    assert_eq!(stored(&pull, "AdditionTest")["passed"], false);
+    pull.edit(
+        "src/main/java/example/Calculator.java",
+        "int sum = a + b;\n        return sum + 1;",
+        "return a + b;",
+    );
+    let (code, green, _) = pull.run_in(&[("PATH", &path)], &["--ci"], &[]);
+    assert_eq!(code, 0, "{green:#}");
+    assert_eq!(names(&green["tests"]), set(&["AdditionTest"]), "{green:#}");
+    assert_eq!(green["reasons"]["example.AdditionTest"], "Failed last time");
 
     // Without --ci the same records name the machine-specific inputs that differ.
     let local = Project::new();

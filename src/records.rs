@@ -22,6 +22,8 @@ type Cases = BTreeMap<String, BTreeSet<String>>;
 /// Store-wide scans need only the external inputs, not every test method's hits.
 #[derive(Deserialize)]
 struct RecordInputs {
+    #[serde(default)]
+    passed: bool,
     snapshot: String,
     #[serde(default)]
     classpath: String,
@@ -97,6 +99,9 @@ struct Raw {
     /// When the test JVM started, in epoch milliseconds.
     #[serde(default)]
     started: u64,
+    /// False when the run only selected: what ran and failed is known, not what it used.
+    #[serde(default = "yes")]
+    evidence: bool,
     parallel: bool,
     /// Agents that tell the evidence of overlapping test classes apart, or share it.
     #[serde(default)]
@@ -114,6 +119,10 @@ struct Raw {
     #[serde(default)]
     packaged: Vec<String>,
     tests: Vec<RawTest>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -942,6 +951,25 @@ fn slot(path: &str) -> String {
     }
 }
 
+/// The content hash of a class path jar. Gradle writes its worker jar anew in every user home,
+/// with the same entries in another order and with other times, so its entries count.
+fn jar_hash(path: &str, bytes: &[u8]) -> String {
+    let generated = Path::new(path)
+        .file_name()
+        .is_some_and(|name| name == "gradle-worker.jar");
+    match jar_entries(bytes).filter(|_| generated) {
+        Some(mut entries) => {
+            entries.sort();
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|(name, crc)| format!("{crc:08x} {name}"))
+                .collect();
+            bytecode::hash(lines.join("\n").as_bytes())
+        }
+        None => bytecode::hash(bytes),
+    }
+}
+
 /// Content hashes of jars, cached by size and modification time in `.sieve/jars.json`.
 struct Jars {
     path: PathBuf,
@@ -972,7 +1000,7 @@ impl Jars {
                 return Some(hash.clone());
             }
         }
-        let hash = bytecode::hash(&fs::read(jar).ok()?);
+        let hash = jar_hash(jar, &fs::read(jar).ok()?);
         self.cache
             .insert(jar.to_owned(), (meta.len(), modified, hash.clone()));
         self.dirty = true;
@@ -1112,6 +1140,20 @@ pub fn record(args: Vec<String>) -> Result<u8> {
         (!raw.parallel || raw.parallel_safe) && raw.errors.is_empty() && !context.is_empty();
     if !raw.selection_note.is_empty() {
         summary.notes.push(raw.selection_note.clone());
+    }
+    if !raw.evidence {
+        for error in &raw.errors {
+            summary.notes.push(format!("Agent error: {error}"));
+        }
+        // Records stay as restored, except that a failed test must run again.
+        for test in raw.tests.iter().filter(|t| !t.passed) {
+            let path = record_path(&dir, module, &test.name);
+            if let Some(mut record) = read_json::<Record>(&path) {
+                record.passed = false;
+                write_json(&path, &record)?;
+            }
+        }
+        return write_summary(&dir, &raw_path, &raw.session, &summary);
     }
     if context.is_empty() {
         summary
@@ -1317,14 +1359,19 @@ pub fn record(args: Vec<String>) -> Result<u8> {
     }
     jars.save()?;
     collect_garbage(&dir)?;
+    write_summary(&dir, &raw_path, &raw.session, &summary)
+}
+
+/// Leaves what a test JVM ran for the `run` that started it.
+fn write_summary(dir: &Path, raw_path: &Path, session: &str, summary: &Summary) -> Result<u8> {
     let name = raw_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("raw")
         .replacen("raw", "summary", 1);
-    let run = run_dir(&dir, &raw.session);
+    let run = run_dir(dir, session);
     fs::create_dir_all(&run)?;
-    write_json(&run.join(format!("{name}.json")), &summary)?;
+    write_json(&run.join(format!("{name}.json")), summary)?;
     Ok(0)
 }
 
@@ -2882,6 +2929,7 @@ fn agent_option(
     config: &Config,
     portable: bool,
     test_methods: bool,
+    evidence: bool,
 ) -> Result<String> {
     let jar = agent_jar()?;
     let exe = env::current_exe()?.canonicalize()?;
@@ -2907,6 +2955,7 @@ fn agent_option(
         ),
         ("portable", portable.to_string()),
         ("test_methods", test_methods.to_string()),
+        ("evidence", evidence.to_string()),
     ] {
         // Properties files treat backslashes as escapes.
         props += &format!("{key}={}\n", value.replace('\\', "\\\\"));
@@ -2968,7 +3017,7 @@ pub fn env_command(args: Vec<String>) -> Result<u8> {
         // A plain Maven launch has no previously validated wrapper invocation. Its absent
         // records must run even when the caller supplies a green Git base.
         java_options(&agent_option(
-            &workspace, &dir, "select", None, "", "", &config, false, false
+            &workspace, &dir, "select", None, "", "", &config, false, false, true
         )?)
     );
     Ok(0)
@@ -3161,12 +3210,10 @@ fn unreached_modules(
     changed: &BTreeSet<String>,
     states: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>> {
-    let Layout { workspace, config } = layout;
-    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
-    if config.build_fingerprint.as_ref() != Some(&graph) {
+    if !graph_is_current(layout)? {
         return Ok(BTreeSet::new());
     }
-    let selected = config.select(changed.clone(), "").modules;
+    let selected = layout.config.select(changed.clone(), "").modules;
     Ok(last
         .modules
         .iter()
@@ -3174,6 +3221,97 @@ fn unreached_modules(
             !selected.contains(*module) && states.get(*module) == Some(&run.state)
         })
         .map(|(module, _)| module.clone())
+        .collect())
+}
+
+/// Whether `impact.json` describes the build as it is now.
+fn graph_is_current(layout: &Layout) -> Result<bool> {
+    let Layout { workspace, config } = layout;
+    let graph = fingerprint::build_inputs_with_logic(workspace, &config.build_logic)?;
+    Ok(config.build_fingerprint.as_ref() == Some(&graph))
+}
+
+/// What a passing `--ci --full` run of several modules tested, for checkouts that restore its
+/// records but not its build output. Removed when a later run could contradict it.
+#[derive(Serialize, Deserialize)]
+struct Shared {
+    context: String,
+    build: String,
+    /// Content hash per path: other checkouts have other modification times.
+    tree: BTreeMap<String, String>,
+    /// [`qualified`] test names per module.
+    modules: BTreeMap<String, BTreeSet<String>>,
+}
+
+const SHARED: &str = "shared.json";
+
+/// The content part of [`tree`]'s stamps.
+fn contents(tree: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tree.iter()
+        .map(|(path, stamp)| {
+            let content = stamp.splitn(3, ':').nth(2).unwrap_or("-");
+            (path.clone(), content.to_owned())
+        })
+        .collect()
+}
+
+/// The modules, with their tests, that no change since the shared run reaches by the module
+/// graph, as in module-level selection. Files that records list count even where the tree
+/// leaves them out; build output does not exist yet and follows from the compared inputs.
+fn unreached_since_shared(
+    layout: &Layout,
+    dir: &Path,
+    shared: Shared,
+    tree: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    if !graph_is_current(layout)? {
+        return Ok(BTreeMap::new());
+    }
+    let now = contents(tree);
+    let changed = now
+        .iter()
+        .filter(|(path, content)| shared.tree.get(*path) != Some(content))
+        .map(|(path, _)| path.clone())
+        .chain(
+            shared
+                .tree
+                .keys()
+                .filter(|p| !now.contains_key(*p))
+                .cloned(),
+        )
+        .collect();
+    let mut selected = layout.config.select(changed, "").modules;
+    let built: Vec<PathBuf> = layout
+        .config
+        .modules
+        .keys()
+        .flat_map(|module| ["target", "build"].map(|name| layout.dir(module).join(name)))
+        .collect();
+    let hashes = Hashes::new(&layout.workspace);
+    for entry in fs::read_dir(dir.join("records"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let module = name.split_once("%3A").map_or(".", |(module, _)| module);
+        let unchanged = read_json::<RecordInputs>(&entry.path()).is_some_and(|record| {
+            record.passed
+                && record.files.iter().all(|(key, hash)| {
+                    let path = key
+                        .strip_prefix(LISTED)
+                        .or_else(|| key.strip_prefix(JAR))
+                        .unwrap_or(key);
+                    let path = layout.workspace.join(path);
+                    built.iter().any(|dir| path.starts_with(dir)) || hashes.of(key) == *hash
+                })
+        });
+        if !unchanged {
+            let module = layout.config.modules.keys().find(|m| encoded(m) == module);
+            selected.extend(module.cloned());
+        }
+    }
+    Ok(shared
+        .modules
+        .into_iter()
+        .filter(|(module, _)| !selected.contains(module))
         .collect())
 }
 
@@ -3809,7 +3947,24 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     });
     // The extension that keeps a Maven module's tests from starting may be in use already.
     let skippable = gradle || !crate::setup::own_maven_extensions(workspace, &extra);
+    // Only full `--ci` runs refresh the shared records; the others would record for nobody.
+    let evidence = !ci || full;
+    let shared = dir.join(SHARED);
+    let restored = match read_json::<Shared>(&shared) {
+        Some(run)
+            if !evidence
+                && run.context == context
+                && run.build == build
+                && !explicit
+                && config.must_run.is_empty()
+                && skippable =>
+        {
+            unreached_since_shared(&layout, &dir, run, &tree)?
+        }
+        _ => BTreeMap::new(),
+    };
     let quiet = match &last {
+        _ if !evidence => restored.keys().cloned().collect(),
         Some(last)
             if last.passed
                 && last.context == context
@@ -3835,6 +3990,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         config,
         ci,
         levers.enabled("test-methods"),
+        evidence,
     )?;
     let run_dir = dir.join("run");
     fs::remove_dir_all(&run_dir)?;
@@ -3904,6 +4060,7 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
         .iter()
         .filter_map(|module| last_tests?.get(module))
         .flat_map(|run| run.tests.iter().cloned())
+        .chain(restored.into_values().flatten())
         .collect();
     let mut reliable = summarize(&dir, &mut selection, quiet_tests)?;
     let now = module_states(&layout, &dir)?;
@@ -3915,7 +4072,9 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
             config.modules.len()
         );
         // The build itself changed what their tests see: the next run asks their records.
-        if let Some(module) = quiet.iter().find(|m| now.get(*m) != states.get(*m)) {
+        // A checkout with nothing but records had no output to compare.
+        let mut quiet = quiet.iter().filter(|_| evidence);
+        if let Some(module) = quiet.find(|m| now.get(*m) != states.get(*m)) {
             reliable = false;
             selection.reason = format!(
                 "{}; the output of {module} changed without a source change",
@@ -3923,7 +4082,9 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
             );
         }
     }
-    if !reliable {
+    if !evidence {
+        selection.reason = format!("{}; records left as restored", selection.reason);
+    } else if !reliable {
         selection.reason = format!(
             "{}; incomplete runtime evidence; no-build shortcut disabled",
             selection.reason
@@ -4003,6 +4164,23 @@ pub fn run(config: &Config, workspace: &Path, run: Run) -> Result<u8> {
     // Test failures come after compilation; other failures may come before.
     if !status.success() && failed.is_empty() {
         tested.clear();
+    }
+    let refreshed = passed && ci && full && config.modules.len() > 1;
+    if refreshed {
+        write_json(
+            &shared,
+            &Shared {
+                context: context.clone(),
+                build: build.clone(),
+                tree: contents(&tree),
+                modules: modules
+                    .iter()
+                    .map(|(module, run)| (module.clone(), run.tests.clone()))
+                    .collect(),
+            },
+        )?;
+    } else if (evidence || !status.success() || !failed.is_empty()) && shared.is_file() {
+        fs::remove_file(&shared)?;
     }
     let (tree, compiled) = compiled_tree(config, last.as_ref(), tree, status.success(), &tested);
     // Later modules still hold the output of the build inputs they were built with.
@@ -4133,6 +4311,31 @@ mod tests {
         fs::remove_file(&jar).unwrap();
         assert_eq!(recorded_hash(root, "jar:a/target/a.jar"), "-");
         assert_eq!(jar_entries(b"no zip file, but long enough"), None);
+    }
+
+    #[test]
+    fn gradles_worker_jar_counts_by_its_entries() {
+        let [one, other] = [
+            zip(&[("a/A.class", 1), ("b/B.class", 2)]),
+            zip(&[("b/B.class", 2), ("a/A.class", 1)]),
+        ];
+        let worker =
+            |bytes: &[u8]| jar_hash("/home/caches/8.13/workerMain/gradle-worker.jar", bytes);
+        assert_eq!(worker(&one), worker(&other));
+        assert_ne!(
+            worker(&one),
+            worker(&zip(&[("a/A.class", 1), ("b/B.class", 3)]))
+        );
+        assert_ne!(worker(&one), worker(&zip(&[("a/A.class", 1)])));
+        assert_ne!(
+            worker(b"not a zip file, one"),
+            worker(b"not a zip file, two")
+        );
+        // The order of a library's entries can matter, so its bytes count.
+        assert_ne!(
+            jar_hash("/r/lib-1.0.jar", &one),
+            jar_hash("/r/lib-1.0.jar", &other)
+        );
     }
 
     #[test]
