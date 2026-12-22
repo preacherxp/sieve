@@ -48,6 +48,8 @@ def read(path):
 def cases():
     ran, failed = [], []
     for path in glob.glob(root + "/**/TEST-*.xml", recursive=True):
+        if "/junitreports/" in path:
+            continue  # TestNG's own copy of Surefire's reports, which only `clean` removes.
         for case in read(path).iter("testcase"):
             if case.find("skipped") is not None:
                 continue
